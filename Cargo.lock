@@ -2470,6 +2470,7 @@ dependencies = [
  "hyper-util",
  "indicatif",
  "ratatui",
+ "regex",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2486,6 +2487,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "unicode-width",
  "walkdir",
 ]
 

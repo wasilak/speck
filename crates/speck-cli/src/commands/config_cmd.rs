@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::config::{self, EffectiveConfig, EffectiveVmConfig};
 
 use crate::output::{self, Output};
+use crate::theme;
 
 #[derive(Serialize)]
 struct Row {
@@ -86,12 +87,18 @@ pub fn run_config(speck_home: &Path, format: Output) -> anyhow::Result<i32> {
         output::emit(format, &doc)?;
         return Ok(code);
     }
-    println!("Config: {}", doc.path);
+    println!("{} {}", theme::format_header("Config:"), doc.path);
     for warning in &doc.warnings {
-        println!("  warning: {warning}");
+        println!(
+            "  {} {warning}",
+            theme::paint("warning:", theme::YELLOW, theme::stdout_color())
+        );
     }
     for error in &doc.errors {
-        println!("  invalid: {error}");
+        println!(
+            "  {} {error}",
+            theme::paint("invalid:", theme::RED, theme::stdout_color())
+        );
     }
     if !doc.valid {
         return Ok(code);
@@ -99,9 +106,9 @@ pub fn run_config(speck_home: &Path, format: Output) -> anyhow::Result<i32> {
     println!(
         "  {}\n",
         if doc.exists {
-            "valid"
+            theme::paint("valid", theme::GREEN, theme::stdout_color())
         } else {
-            "not found; using defaults"
+            "not found; using defaults".to_owned()
         }
     );
 

@@ -6,5 +6,6 @@ use crate::CompletionArgs;
 
 pub fn run_completion(args: CompletionArgs) {
     let mut cmd = Cli::command();
-    generate(args.shell, &mut cmd, "spk", &mut std::io::stdout());
+    let name = cmd.get_name().to_owned();
+    generate(args.shell, &mut cmd, name, &mut std::io::stdout());
 }

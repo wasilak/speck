@@ -5,14 +5,13 @@ use std::task::{Context, Poll};
 
 use http_body_util::BodyExt;
 use http_body_util::Full;
+use hyper::body::Body;
 use hyper::body::Bytes;
 use hyper::body::Incoming;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::UnixStream;
 use tower::Service;
-
-type DockerHttpClient = Client<UnixConnector, Full<Bytes>>;
 
 #[derive(Clone)]
 struct UnixConnector {
@@ -54,14 +53,19 @@ impl DockerClient {
         }
     }
 
-    fn http_client(&self) -> DockerHttpClient {
+    fn http_client<B>(&self) -> Client<UnixConnector, B>
+    where
+        B: Body<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         Client::builder(TokioExecutor::new()).build(UnixConnector::new(self.sock_path.clone()))
     }
 
-    async fn request(
-        &self,
-        req: hyper::Request<Full<Bytes>>,
-    ) -> anyhow::Result<hyper::Response<Incoming>> {
+    async fn request<B>(&self, req: hyper::Request<B>) -> anyhow::Result<hyper::Response<Incoming>>
+    where
+        B: Body<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         Ok(self.http_client().request(req).await?)
     }
 
@@ -90,6 +94,15 @@ impl DockerClient {
         read_body(resp.into_body()).await
     }
 
+    pub async fn get_stream(&self, path: &str) -> anyhow::Result<hyper::Response<Incoming>> {
+        let uri: hyper::Uri = format!("http://localhost{path}").parse()?;
+        let req = hyper::Request::builder()
+            .method("GET")
+            .uri(&uri)
+            .body(Full::new(Bytes::new()))?;
+        self.request(req).await
+    }
+
     pub async fn post<T: Into<hyper::body::Bytes>>(
         &self,
         path: &str,
@@ -103,7 +116,16 @@ impl DockerClient {
             .header("Content-Type", content_type)
             .body(Full::new(body.into()))?;
         let resp = self.request(req).await?;
+        let status = resp.status();
         let body = read_body(resp.into_body()).await?;
+        anyhow::ensure!(
+            status.is_success(),
+            "Docker API returned HTTP {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        );
+        if body.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
         Ok(serde_json::from_slice(&body)?)
     }
 
@@ -116,6 +138,47 @@ impl DockerClient {
         self.post(path, bytes, "application/json").await
     }
 
+    /// POST an empty body and return the response without assuming it contains JSON.
+    pub async fn post_empty_response(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<hyper::Response<Incoming>> {
+        let uri: hyper::Uri = format!("http://localhost{path}").parse()?;
+        let req = hyper::Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .body(Full::new(Bytes::new()))?;
+        self.request(req).await
+    }
+
+    /// Open a Docker attach/exec stream using the Engine's HTTP/1 upgrade protocol.
+    pub async fn post_upgrade(
+        &self,
+        path: &str,
+        value: &serde_json::Value,
+    ) -> anyhow::Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
+        let uri: hyper::Uri = format!("http://localhost{path}").parse()?;
+        let req = hyper::Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header(hyper::header::CONNECTION, "Upgrade")
+            .header(hyper::header::UPGRADE, "tcp")
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(value)?)))?;
+        let response = self.request(req).await?;
+        let status = response.status();
+        if status != hyper::StatusCode::SWITCHING_PROTOCOLS {
+            let body = read_body(response.into_body()).await?;
+            anyhow::bail!(
+                "Docker stream upgrade failed with HTTP {status}: {}",
+                String::from_utf8_lossy(&body).trim()
+            );
+        }
+        Ok(hyper_util::rt::TokioIo::new(
+            hyper::upgrade::on(response).await?,
+        ))
+    }
+
     pub async fn post_empty(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let uri: hyper::Uri = format!("http://localhost{path}").parse()?;
         let req = hyper::Request::builder()
@@ -123,7 +186,16 @@ impl DockerClient {
             .uri(&uri)
             .body(Full::new(Bytes::new()))?;
         let resp = self.request(req).await?;
+        let status = resp.status();
         let body = read_body(resp.into_body()).await?;
+        anyhow::ensure!(
+            status.is_success(),
+            "Docker API returned HTTP {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        );
+        if body.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
         Ok(serde_json::from_slice(&body)?)
     }
 
@@ -157,14 +229,22 @@ impl DockerClient {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    pub async fn post_body_raw(&self, path: &str, body: Full<Bytes>) -> anyhow::Result<Vec<u8>> {
+    pub async fn post_body_stream_response<B>(
+        &self,
+        path: &str,
+        body: B,
+    ) -> anyhow::Result<hyper::Response<Incoming>>
+    where
+        B: Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let uri: hyper::Uri = format!("http://localhost{path}").parse()?;
         let req = hyper::Request::builder()
             .method("POST")
             .uri(&uri)
-            .body(body)?;
-        let resp = self.request(req).await?;
-        read_body(resp.into_body()).await
+            .header("Content-Type", "application/x-tar")
+            .body(Box::pin(body))?;
+        self.request(req).await
     }
 }
 
@@ -175,6 +255,8 @@ async fn read_body(body: Incoming) -> anyhow::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     const SOURCE: &str = include_str!("docker_client.rs");
 
     #[test]
@@ -208,17 +290,67 @@ mod tests {
             "DockerClient must not keep unused socket-path markers"
         );
         assert!(
-            SOURCE.contains("async fn request("),
+            SOURCE.contains("async fn request<"),
             "DockerClient should centralize request execution through one Unix-backed helper"
         );
+    }
 
-        let raw_body_path = SOURCE
-            .split("pub async fn post_body_raw")
-            .nth(1)
-            .expect("post_body_raw should exist");
-        assert!(
-            raw_body_path.contains(concat!("self", ".request(")),
-            "post_body_raw must use the same shared Unix request helper as JSON methods"
-        );
+    #[tokio::test]
+    async fn docker_client_upgrades_attach_and_preserves_raw_stream_bytes() {
+        let socket = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            ".docker-upgrade-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            let header_end = loop {
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(position) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break position + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            assert!(headers.contains("connection: upgrade"));
+            assert!(headers.contains("upgrade: tcp"));
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert_ne!(count, 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            stream
+                .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+                .await
+                .unwrap();
+            stream.write_all(b"raw-output").await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let client = super::DockerClient::new(&socket);
+        let mut upgraded = client
+            .post_upgrade(
+                "/containers/test/attach?stream=1",
+                &serde_json::json!({"stdin": false}),
+            )
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        upgraded.read_to_end(&mut output).await.unwrap();
+        assert_eq!(output, b"raw-output");
+        server.await.unwrap();
+        let _ = std::fs::remove_file(socket);
     }
 }

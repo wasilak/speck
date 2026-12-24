@@ -9,7 +9,7 @@ use anstream::println;
 use crate::config;
 use crate::docker_client::DockerClient;
 use crate::output::{self, Output};
-use crate::theme::{GREEN, RED, RESET, YELLOW};
+use crate::theme::{self, GREEN, RED, YELLOW};
 use crate::{DoctorArgs, DoctorSubcommand};
 
 /// Outcome of a single health check performed by `spk doctor`.
@@ -59,17 +59,29 @@ struct DoctorDoc {
 /// Print one check result line to stdout using the Speck colour scheme.
 pub fn print_check(label: &str, result: &CheckResult) {
     match result {
-        CheckResult::Pass => println!("  {GREEN}PASS{RESET}  {label}"),
+        CheckResult::Pass => println!(
+            "  {}  {label}",
+            theme::paint("PASS", GREEN, theme::stdout_color())
+        ),
         CheckResult::PassWithDetail { detail } => {
-            println!("  {GREEN}PASS{RESET}  {label}\n         {detail}")
+            println!(
+                "  {}  {label}\n         {detail}",
+                theme::paint("PASS", GREEN, theme::stdout_color())
+            )
         }
         CheckResult::Fail { hint } => {
-            println!("  {RED}FAIL{RESET}  {label}\n         hint: {hint}")
+            println!(
+                "  {}  {label}\n         hint: {hint}",
+                theme::paint("FAIL", RED, theme::stdout_color())
+            )
         }
         CheckResult::Warn { detail } => {
-            println!("  {YELLOW}WARN{RESET}  {label}\n         {detail}")
+            println!(
+                "  {}  {label}\n         {detail}",
+                theme::paint("WARN", YELLOW, theme::stdout_color())
+            )
         }
-        CheckResult::Skip { reason } => println!("  {YELLOW}INFO{RESET}  {label} ({reason})"),
+        CheckResult::Skip { reason } => println!("  INFO  {label} ({reason})"),
     }
 }
 
@@ -434,6 +446,7 @@ async fn guest_exec(command: &str) -> Option<(i32, String)> {
         Duration::from_secs(15),
         tokio::process::Command::new("ssh")
             .args(&argv)
+            .kill_on_drop(true)
             .stdin(std::process::Stdio::null())
             .output(),
     )
@@ -637,7 +650,7 @@ fn trace_dns(hostname: &str) -> anyhow::Result<DnsTraceResult> {
 pub async fn run_doctor_dns(_speck_home: &Path, hostname: &str) -> anyhow::Result<i32> {
     let result = trace_dns(hostname)?;
 
-    println!("DNS trace for: {hostname}\n");
+    println!("{} {hostname}\n", theme::format_header("DNS trace for:"));
 
     match &result.nameserver {
         Some(ns) if result.vpn_scoped => println!("  Nameserver: {ns}  (VPN split-DNS)"),
@@ -648,7 +661,8 @@ pub async fn run_doctor_dns(_speck_home: &Path, hostname: &str) -> anyhow::Resul
     if let Some(err) = &result.error {
         println!();
         println!(
-            "  {RED}FAIL{RESET}  resolution failed: {err}\n         hint: check network connectivity or VPN DNS configuration"
+            "  {}  resolution failed: {err}\n         hint: check network connectivity or VPN DNS configuration",
+            theme::paint("FAIL", RED, theme::stdout_color())
         );
         return Ok(1);
     }
@@ -659,14 +673,243 @@ pub async fn run_doctor_dns(_speck_home: &Path, hostname: &str) -> anyhow::Resul
 
     println!();
     if result.addrs.is_empty() {
-        println!("  {YELLOW}WARN{RESET}  resolver returned no addresses for {hostname}");
+        println!(
+            "  {}  resolver returned no addresses for {hostname}",
+            theme::paint("WARN", YELLOW, theme::stdout_color())
+        );
         Ok(0)
     } else {
         println!(
-            "  {GREEN}PASS{RESET}  host resolver working — guest DNS inherits this path via vsock proxy"
+            "  {}  host resolver working — guest DNS inherits this path via vsock proxy",
+            theme::paint("PASS", GREEN, theme::stdout_color())
         );
         Ok(0)
     }
+}
+
+fn validate_destination(hostname: &str, port: u16, container: Option<&str>) -> anyhow::Result<()> {
+    let domain = hostname.strip_suffix('.').unwrap_or(hostname);
+    let valid_domain = !domain.is_empty()
+        && domain.len() <= 253
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    anyhow::ensure!(
+        valid_domain || hostname.parse::<std::net::IpAddr>().is_ok(),
+        "invalid destination hostname"
+    );
+    anyhow::ensure!(port != 0, "destination port must be nonzero");
+    if let Some(container) = container {
+        anyhow::ensure!(
+            !container.is_empty()
+                && !container.starts_with('-')
+                && container
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
+            "invalid container name or ID"
+        );
+    }
+    Ok(())
+}
+
+async fn run_probe_process(program: &str, args: &[&str]) -> Option<(i32, String)> {
+    let result = tokio::time::timeout(
+        Duration::from_secs(12),
+        tokio::process::Command::new(program)
+            .args(args)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await;
+    match result {
+        Ok(Ok(output)) => {
+            let detail = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Some((output.status.code().unwrap_or(1), detail))
+        }
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(Err(err)) => Some((1, err.to_string())),
+        Err(_) => Some((1, "probe timed out".into())),
+    }
+}
+
+fn probe_result(result: Option<(i32, String)>, tls: bool, elapsed: Duration) -> CheckResult {
+    let Some((code, detail)) = result else {
+        return CheckResult::Skip {
+            reason: "probe unavailable".into(),
+        };
+    };
+    // wget prints response headers in spider mode. Keep the status line and
+    // diagnostic messages without exposing headers such as Set-Cookie.
+    let lower_detail = detail.to_ascii_lowercase();
+    let detail = detail
+        .lines()
+        .filter(|line| !tls || !line.starts_with("  ") || line.trim_start().starts_with("HTTP/"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let detail = format!("{} ms: {}", elapsed.as_millis(), detail.trim());
+    let handshake = tls
+        && detail.lines().any(|line| {
+            line.split_once("TLS ")
+                .and_then(|(_, value)| value.trim().parse::<f64>().ok())
+                .is_some_and(|time| time > 0.0)
+                || line.trim_start().starts_with("HTTP/")
+        });
+    if tls && lower_detail.contains("certificate validation not implemented") {
+        CheckResult::Skip {
+            reason: "TLS tool cannot verify certificates".into(),
+        }
+    } else if code == 127 {
+        CheckResult::Skip { reason: detail }
+    } else if tls && lower_detail.contains("certificate verify failed") {
+        CheckResult::Fail { hint: detail }
+    } else if code == 0
+        || (handshake && !matches!(code, 35 | 51 | 58 | 59 | 60 | 77 | 82 | 83 | 90 | 91))
+    {
+        CheckResult::PassWithDetail { detail }
+    } else {
+        CheckResult::Fail { hint: detail }
+    }
+}
+
+async fn run_network_doctor(
+    speck_home: &Path,
+    hostname: &str,
+    port: u16,
+    container: Option<&str>,
+) -> anyhow::Result<i32> {
+    validate_destination(hostname, port, container)?;
+    let url_host = if hostname.contains(':') {
+        format!("[{hostname}]")
+    } else {
+        hostname.to_owned()
+    };
+    let url = format!("https://{url_host}:{port}/");
+    let mut checks = Vec::new();
+    let start = std::time::Instant::now();
+    let dns = match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((hostname, port)),
+    )
+    .await
+    {
+        Ok(Ok(addresses)) => {
+            let addresses: Vec<_> = addresses.map(|a| a.ip().to_string()).collect();
+            Some((i32::from(addresses.is_empty()), addresses.join(", ")))
+        }
+        Ok(Err(err)) => Some((1, err.to_string())),
+        Err(_) => Some((1, "DNS timeout".into())),
+    };
+    checks.push((
+        "Mac DNS".to_owned(),
+        probe_result(dns, false, start.elapsed()),
+    ));
+    let start = std::time::Instant::now();
+    let tcp = match tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect((hostname, port)),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Some((0, "connected".into())),
+        Ok(Err(err)) => Some((1, err.to_string())),
+        Err(_) => Some((1, "connection timeout".into())),
+    };
+    checks.push((
+        "Mac TCP".to_owned(),
+        probe_result(tcp, false, start.elapsed()),
+    ));
+    let curl_args = [
+        "--noproxy",
+        "*",
+        "--head",
+        "--silent",
+        "--show-error",
+        "--output",
+        "/dev/null",
+        "--write-out",
+        "TLS %{time_appconnect}\n",
+        "--connect-timeout",
+        "5",
+        "--max-time",
+        "8",
+        &url,
+    ];
+    let start = std::time::Instant::now();
+    let tls = run_probe_process("curl", &curl_args).await;
+    checks.push((
+        "Mac TLS".to_owned(),
+        probe_result(tls, true, start.elapsed()),
+    ));
+
+    let probes = [
+        (
+            "DNS",
+            format!(
+                "if command -v getent >/dev/null; then getent hosts {hostname}; elif command -v nslookup >/dev/null; then nslookup {hostname}; else exit 127; fi 2>&1"
+            ),
+        ),
+        ("TCP", format!("nc -z -w5 {hostname} {port} 2>&1")),
+        (
+            "TLS",
+            format!(
+                "if command -v curl >/dev/null; then curl --noproxy '*' --head --silent --show-error --output /dev/null --write-out 'TLS %{{time_appconnect}}\\n' --connect-timeout 5 --max-time 8 '{url}'; elif command -v wget >/dev/null; then http_proxy= https_proxy= HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= all_proxy= wget -S --spider -T5 '{url}'; else echo 'curl and wget unavailable'; exit 127; fi 2>&1"
+            ),
+        ),
+    ];
+    let docker_host = format!("unix://{}", speck_home.join("speck.sock").display());
+    for (name, command) in probes {
+        let start = std::time::Instant::now();
+        let result = guest_exec(&command).await;
+        checks.push((
+            format!("VM {name}"),
+            probe_result(result, name == "TLS", start.elapsed()),
+        ));
+        if let Some(container) = container {
+            let start = std::time::Instant::now();
+            let result = run_probe_process(
+                "docker",
+                &[
+                    "--host",
+                    &docker_host,
+                    "exec",
+                    container,
+                    "sh",
+                    "-c",
+                    &command,
+                ],
+            )
+            .await;
+            checks.push((
+                format!("Container {name}"),
+                probe_result(result, name == "TLS", start.elapsed()),
+            ));
+        }
+    }
+    println!(
+        "{} {hostname}:{port}",
+        theme::format_header("Network trace for:")
+    );
+    for (label, result) in &checks {
+        if let CheckResult::Skip { reason } = result {
+            println!("  SKIP  {label} ({reason})");
+        } else {
+            print_check(label, result);
+        }
+    }
+    Ok(i32::from(checks.iter().any(|(_, result)| {
+        matches!(result, CheckResult::Fail { .. })
+    })))
 }
 
 /// Entry point for `spk doctor`.
@@ -682,6 +925,18 @@ pub async fn run_doctor(
     args: DoctorArgs,
     format: Output,
 ) -> anyhow::Result<i32> {
+    if let Some(DoctorSubcommand::Network {
+        hostname,
+        port,
+        container,
+    }) = &args.command
+    {
+        anyhow::ensure!(
+            format.is_plain(),
+            "`spk doctor network` supports only plain output"
+        );
+        return run_network_doctor(speck_home, hostname, *port, container.as_deref()).await;
+    }
     if let Some(DoctorSubcommand::Dns { hostname }) = args.command {
         anyhow::ensure!(
             format.is_plain(),
@@ -706,7 +961,7 @@ pub async fn run_doctor(
         return Ok(if any_fail { 1 } else { 0 });
     }
 
-    println!("Speck Doctor\n");
+    println!("{}\n", theme::format_header("Speck Doctor"));
 
     let speck_home_note = if std::env::var("SPECK_HOME").is_ok() {
         " (from $SPECK_HOME env)"
@@ -747,6 +1002,65 @@ async fn run_checks(speck_home: &Path) -> Vec<(&'static str, CheckResult)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn network_destination_rejects_shell_and_option_injection() {
+        for host in ["-e", "a;id", "a$(id)", "a b", "a'", "bad..name", ""] {
+            assert!(
+                super::validate_destination(host, 443, None).is_err(),
+                "{host}"
+            );
+        }
+        assert!(super::validate_destination("registry.corp.example", 443, Some("app-1")).is_ok());
+        assert!(super::validate_destination("::1", 443, None).is_ok());
+        assert!(super::validate_destination("example.org", 443, Some("--privileged")).is_err());
+        assert!(super::validate_destination("example.org", 0, None).is_err());
+    }
+
+    #[test]
+    fn network_probe_distinguishes_tls_failure_and_missing_tools() {
+        use super::{CheckResult, probe_result};
+        let elapsed = std::time::Duration::from_millis(10);
+        assert!(matches!(
+            probe_result(
+                Some((60, "TLS 0.000\ncertificate verification failed".into())),
+                true,
+                elapsed
+            ),
+            CheckResult::Fail { .. }
+        ));
+        assert!(matches!(
+            probe_result(Some((127, "curl: not found".into())), true, elapsed),
+            CheckResult::Skip { .. }
+        ));
+        assert!(matches!(
+            probe_result(
+                Some((52, "TLS 0.012\nempty response".into())),
+                true,
+                elapsed
+            ),
+            CheckResult::PassWithDetail { .. }
+        ));
+        assert!(matches!(
+            probe_result(
+                Some((1, "Connecting\n HTTP/1.1 404 Not Found".into())),
+                true,
+                elapsed
+            ),
+            CheckResult::PassWithDetail { .. }
+        ));
+        assert!(matches!(
+            probe_result(
+                Some((0, "TLS certificate validation not implemented".into())),
+                true,
+                elapsed
+            ),
+            CheckResult::Skip { .. }
+        ));
+        assert!(matches!(
+            probe_result(Some((1, "certificate verify failed".into())), true, elapsed),
+            CheckResult::Fail { .. }
+        ));
+    }
     use super::*;
 
     #[test]

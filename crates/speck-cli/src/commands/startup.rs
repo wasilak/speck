@@ -30,6 +30,7 @@ impl Progress {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         std::fs::write(&path, format!("{} {started}\n", std::process::id()))?;
+        tracing::info!("startup timing: begin");
         Ok(Self { path })
     }
 
@@ -50,6 +51,7 @@ impl Drop for Progress {
 
 /// Append a finished stage. Usable from a blocking task through the path.
 pub fn mark_done(path: &Path, stage: &str) {
+    tracing::info!(stage, "startup timing: stage complete");
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
         let _ = writeln!(f, "{stage}");
     }

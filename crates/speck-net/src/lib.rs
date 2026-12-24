@@ -23,8 +23,7 @@ use std::os::unix::io::RawFd;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Poll interval while connections are live (host→guest data is drained from
-/// bridge channels only when the loop runs).
+/// Poll interval while other protocols or connection setup need timer polling.
 const BUSY_POLL: Duration = Duration::from_millis(5);
 /// Poll interval with no connections: only smoltcp timers need servicing.
 const IDLE_POLL: Duration = Duration::from_millis(100);
@@ -103,6 +102,7 @@ impl SpeckNet {
 
             // Re-origination bridge and DHCP server
             let mut reorigin = reorigin::ReoriginBridge::new(self.config.mtu);
+            let reorigin_wake = reorigin.notifier();
             let mut port_publish = PortPublishBridge::new(self.config.mtu);
             for port_map in port_maps {
                 if let Err(e) = port_publish.add_port_map(port_map) {
@@ -120,13 +120,11 @@ impl SpeckNet {
             // Poll loop
             loop {
                 // Held SYN frames never make the fd readable again, so only wait
-                // when the device has nothing queued. With live connections,
-                // poll every 5 ms so host→guest data is forwarded promptly even
-                // when the guest is waiting (e.g., TLS handshake ServerHello).
-                // When idle, guest packets still wake us via fd readiness, so a
-                // long timeout only delays smoltcp timers and saves wake-ups.
+                // when the device has nothing queued. Established TCP bridges
+                // notify the loop when host data, channel capacity or EOF arrives.
+                // Other protocols and connection setup retain the short timer.
                 if !net.device_mut().has_pending_frames() {
-                    let busy = reorigin.is_active()
+                    let busy = reorigin.needs_polling()
                         || connector.is_active()
                         || udp.is_active()
                         || icmp.is_active()
@@ -135,12 +133,15 @@ impl SpeckNet {
                     // Never sleep past a deadline smoltcp has (e.g. the next
                     // fragment of a reply larger than the MTU).
                     let wait = net.poll_delay().map_or(base, |d| d.min(base));
-                    match tokio::time::timeout(wait, async_fd.readable()).await {
-                        Ok(Ok(mut guard)) => guard.clear_ready(),
-                        Ok(Err(e)) => {
+                    tokio::select! {
+                        result = async_fd.readable() => match result {
+                            Ok(mut guard) => guard.clear_ready(),
+                            Err(e) => {
                             return Err(Error::Netstack(format!("readable: {e}")));
-                        }
-                        Err(_) => {} // timeout — fall through to poll bridges
+                            }
+                        },
+                        _ = reorigin_wake.notified() => {},
+                        _ = tokio::time::sleep(wait) => {},
                     }
                 }
 

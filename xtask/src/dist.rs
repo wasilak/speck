@@ -180,7 +180,17 @@ fn build_codesign_args(binary: &Path) -> Vec<&str> {
 
 fn sign_release_binary() -> Result<(), String> {
     let args = build_codesign_args(release_binary_path());
-    run_command(Command::new("codesign").args(args))
+    run_command(Command::new("codesign").args(args))?;
+    link_speck(release_binary_path())
+}
+
+pub(crate) fn link_speck(spk: &Path) -> Result<(), String> {
+    let alias = spk.with_file_name("speck");
+    if std::fs::read_link(&alias).is_ok_and(|target| target == Path::new("spk")) {
+        return Ok(());
+    }
+    std::os::unix::fs::symlink("spk", &alias)
+        .map_err(|err| format!("failed to link {} to spk: {err}", alias.display()))
 }
 
 fn stage_signed_binary() -> Result<(), String> {
@@ -205,7 +215,7 @@ fn stage_signed_binary() -> Result<(), String> {
             staged_binary_path().display()
         )
     })?;
-    Ok(())
+    link_speck(staged_binary_path())
 }
 
 fn build_productbuild_args(version: &str) -> Vec<String> {
@@ -273,6 +283,7 @@ fn build_binary_archive_args(version: &str) -> Vec<String> {
             .display()
             .to_string(),
         "spk".to_string(),
+        "speck".to_string(),
     ]
 }
 
@@ -602,6 +613,7 @@ mod tests {
                 .any(|arg| arg.contains("notarytool") || arg.contains("stapler"))
         );
         assert!(binary_args.iter().any(|arg| arg == "spk"));
+        assert!(binary_args.iter().any(|arg| arg == "speck"));
         assert!(binary_args.iter().any(|arg| {
             arg == "dist/spk-0.1.0-aarch64-apple-darwin-development-non-notarized-binary.tar.gz"
         }));

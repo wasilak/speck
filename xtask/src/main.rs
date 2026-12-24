@@ -153,6 +153,10 @@ fn task_codesign_dev() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    if let Err(message) = dist::link_speck(std::path::Path::new(binary)) {
+        eprintln!("{message}");
+        return ExitCode::FAILURE;
+    }
     println!("codesign-dev: signed {binary} with ad-hoc signature + virtualization entitlement");
     ExitCode::from(0)
 }
@@ -260,6 +264,12 @@ fn task_sign() -> ExitCode {
         .expect("failed to verify codesign");
 
     if verify.status.success() {
+        if binary_name == "spk"
+            && let Err(message) = dist::link_speck(std::path::Path::new(&binary_path))
+        {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
         let stdout = String::from_utf8_lossy(&verify.stdout);
         println!("Signing OK");
         println!("{stdout}");
