@@ -48,7 +48,11 @@ pub async fn run_force_stop(speck_home: &Path) -> anyhow::Result<()> {
     for stale in ["run/control.sock", "run/speck.pid"] {
         let _ = std::fs::remove_file(speck_home.join(stale));
     }
-    println!("Speck{} stopped (forced).", profile.display_suffix());
+    println!(
+        "Speck{} {} (forced).",
+        profile.display_suffix(),
+        crate::theme::paint("stopped", crate::theme::GREEN, crate::theme::stdout_color())
+    );
     Ok(())
 }
 
@@ -139,8 +143,9 @@ pub async fn run_down(speck_home: &Path) -> anyhow::Result<()> {
 
     // Step 5 — User-facing confirmation
     println!(
-        "Speck{} stopped.",
-        crate::profile::current().display_suffix()
+        "Speck{} {}.",
+        crate::profile::current().display_suffix(),
+        crate::theme::paint("stopped", crate::theme::GREEN, crate::theme::stdout_color())
     );
 
     Ok(())

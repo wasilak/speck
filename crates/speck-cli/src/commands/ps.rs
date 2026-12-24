@@ -3,7 +3,7 @@ use std::path::Path;
 use anstream::println;
 
 use crate::docker_client::DockerClient;
-use crate::theme::{NEON_CYAN, RESET, format_header, format_id, format_status};
+use crate::{output, theme::format_id};
 
 pub async fn run_ps(speck_home: &Path) -> anyhow::Result<()> {
     let sock_path = speck_home.join("speck.sock");
@@ -15,32 +15,31 @@ pub async fn run_ps(speck_home: &Path) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("unexpected response format from /containers/json"))?;
 
     if containers.is_empty() {
-        println!("{NEON_CYAN}No containers{RESET}");
+        println!("No containers");
         return Ok(());
     }
 
-    println!(
-        "{}  {}  {}  {}",
-        format_header("CONTAINER ID"),
-        format_header("IMAGE"),
-        format_header("STATUS"),
-        format_header("CREATED"),
+    let rows: Vec<[String; 4]> = containers
+        .iter()
+        .map(|c| {
+            [
+                format_id(c["Id"].as_str().unwrap_or("")),
+                c["Image"].as_str().unwrap_or("").to_owned(),
+                c["State"].as_str().unwrap_or("").to_owned(),
+                c["Created"].as_str().unwrap_or("").to_owned(),
+            ]
+        })
+        .collect();
+    anstream::print!(
+        "{}",
+        output::table(
+            &["CONTAINER ID", "IMAGE", "STATUS", "CREATED"],
+            &rows,
+            2,
+            "  ",
+            crate::theme::stdout_color(),
+        )
     );
-
-    for c in containers {
-        let id = c["Id"].as_str().unwrap_or("");
-        let image = c["Image"].as_str().unwrap_or("");
-        let status = c["State"].as_str().unwrap_or("");
-        let created = c["Created"].as_str().unwrap_or("");
-
-        println!(
-            "{}  {}  {}  {}",
-            format_id(id),
-            image,
-            format_status(status),
-            created,
-        );
-    }
 
     Ok(())
 }

@@ -4,7 +4,7 @@ use anstream::println;
 
 use crate::RmArgs;
 use crate::docker_client::DockerClient;
-use crate::theme::NEON_CYAN;
+use crate::theme;
 
 pub async fn run_rm(args: RmArgs, speck_home: &Path) -> anyhow::Result<()> {
     let sock_path = speck_home.join("speck.sock");
@@ -14,7 +14,11 @@ pub async fn run_rm(args: RmArgs, speck_home: &Path) -> anyhow::Result<()> {
         .delete(&format!("/containers/{}", args.container))
         .await?;
 
-    println!("{NEON_CYAN}Container {} removed\x1b[0m", args.container);
+    println!(
+        "Container {} {}",
+        args.container,
+        theme::paint("removed", theme::GREEN, theme::stdout_color())
+    );
 
     Ok(())
 }

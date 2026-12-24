@@ -7,6 +7,89 @@ use crate::vm_thread::{VmCommand, VmThread};
 use crate::vsock::VzSocket;
 use speck_core::EventSink;
 
+const BRIDGE_CHUNK_SIZE: usize = 65536;
+const BRIDGE_MIN_CHUNK_CHARGE: usize = 4096;
+const BRIDGE_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const BRIDGE_QUEUE_CHUNKS: usize = BRIDGE_QUEUE_BYTES / BRIDGE_MIN_CHUNK_CHARGE;
+const BRIDGE_GLOBAL_QUEUE_BYTES: usize = 256 * 1024 * 1024;
+static BRIDGE_GLOBAL_QUEUED_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct BridgeQueueChunk {
+    bytes: Vec<u8>,
+    charged_bytes: usize,
+    bridge_queued_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for BridgeQueueChunk {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+
+        BRIDGE_GLOBAL_QUEUED_BYTES.fetch_sub(self.charged_bytes, Ordering::Relaxed);
+        self.bridge_queued_bytes
+            .fetch_sub(self.charged_bytes, Ordering::Relaxed);
+    }
+}
+
+enum BridgeQueueError {
+    BudgetExceeded,
+    Disconnected,
+}
+
+fn reserve_bridge_bytes(
+    counter: &std::sync::atomic::AtomicUsize,
+    bytes: usize,
+    limit: usize,
+) -> bool {
+    use std::sync::atomic::Ordering;
+
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        if bytes > limit.saturating_sub(current) {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + bytes,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn try_enqueue_bridge_chunk(
+    tx: &std::sync::mpsc::SyncSender<BridgeQueueChunk>,
+    bridge_queued_bytes: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    bytes: Vec<u8>,
+) -> Result<(), BridgeQueueError> {
+    let charged_bytes = bytes.len().max(BRIDGE_MIN_CHUNK_CHARGE);
+    if !reserve_bridge_bytes(
+        &BRIDGE_GLOBAL_QUEUED_BYTES,
+        charged_bytes,
+        BRIDGE_GLOBAL_QUEUE_BYTES,
+    ) {
+        return Err(BridgeQueueError::BudgetExceeded);
+    }
+    if !reserve_bridge_bytes(bridge_queued_bytes, charged_bytes, BRIDGE_QUEUE_BYTES) {
+        BRIDGE_GLOBAL_QUEUED_BYTES.fetch_sub(charged_bytes, std::sync::atomic::Ordering::Relaxed);
+        return Err(BridgeQueueError::BudgetExceeded);
+    }
+
+    let chunk = BridgeQueueChunk {
+        bytes,
+        charged_bytes,
+        bridge_queued_bytes: std::sync::Arc::clone(bridge_queued_bytes),
+    };
+    match tx.try_send(chunk) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full(_)) => Err(BridgeQueueError::BudgetExceeded),
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => Err(BridgeQueueError::Disconnected),
+    }
+}
+
 pub struct Guest {
     thread: VmThread,
     config: GuestConfig,
@@ -363,17 +446,23 @@ fn bridge_vsock_unix(vsock: VzSocket, stream: std::os::unix::net::UnixStream) {
     }
     let cancel_r = pipe_fds[0];
     let cancel_w = pipe_fds[1];
+    let overflow_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let overflow_cancelled_writer = std::sync::Arc::clone(&overflow_cancelled);
 
-    // vsock → unix: decoupled into a drain thread and a downstream writer
-    // thread. An unbounded queue is safe here: vsock connections carry
-    // request/response gRPC streams (containerd/BuildKit/dockerd), not
-    // infinite firehoses, so the queue depth is bounded in practice by one
-    // connection's response burst — the same trade-off as the reorigin
-    // channel design. A bounded channel with a blocking send would
-    // reintroduce exactly the backpressure that makes Virtualization.framework
-    // drop data and close the connection once its fixed 8KB socketpair SNDBUF
-    // fills.
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    // Keep draining vsock without waiting for the downstream writer. Queue
+    // usage is capped at 16 MiB per connection and 256 MiB across all bridges.
+    // On overflow, abort explicitly; never block the reader or report success.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<BridgeQueueChunk>(BRIDGE_QUEUE_CHUNKS);
+    let bridge_queued_bytes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let bridge_queued_bytes_drain = std::sync::Arc::clone(&bridge_queued_bytes);
+    let cancel_w_drain = unsafe { libc::dup(cancel_w) };
+    if cancel_w_drain < 0 {
+        unsafe {
+            libc::close(cancel_r);
+            libc::close(cancel_w);
+        }
+        return;
+    }
 
     // Drain thread: owns the vsock read fd. Never blocks on anything except
     // the vsock read itself, so the framework's writer-side buffer is always
@@ -387,24 +476,56 @@ fn bridge_vsock_unix(vsock: VzSocket, stream: std::os::unix::net::UnixStream) {
     // that releases the parked unix→vsock thread.
     std::thread::spawn(move || {
         let vsock_read = vsock;
-        let mut buf = [0u8; 65536];
+        let mut buf = [0u8; BRIDGE_CHUNK_SIZE];
+        let mut overflowed = false;
+        let mut bytes_read = 0u64;
         loop {
             match vsock_read.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    tracing::debug!(error = %err, bytes_read, "vsock proxy read ended with error");
+                    break;
+                }
                 Ok(n) => {
-                    if tx.send(buf[..n].to_vec()).is_err() {
-                        break;
+                    bytes_read += n as u64;
+                    match try_enqueue_bridge_chunk(
+                        &tx,
+                        &bridge_queued_bytes_drain,
+                        buf[..n].to_vec(),
+                    ) {
+                        Ok(()) => {}
+                        Err(BridgeQueueError::BudgetExceeded) => {
+                            overflowed = true;
+                            break;
+                        }
+                        Err(BridgeQueueError::Disconnected) => break,
                     }
                 }
             }
         }
+        tracing::debug!(bytes_read, overflowed, "vsock proxy drain ended");
+        if overflowed {
+            tracing::warn!(
+                per_stream_queue_bytes = BRIDGE_QUEUE_BYTES,
+                global_queue_bytes = BRIDGE_GLOBAL_QUEUE_BYTES,
+                "vsock proxy slow consumer exceeded its queue; cancelling connection"
+            );
+            let overflow = [1u8];
+            unsafe {
+                libc::write(
+                    cancel_w_drain,
+                    overflow.as_ptr() as *const libc::c_void,
+                    overflow.len(),
+                );
+            }
+        }
+        unsafe { libc::close(cancel_w_drain) };
     });
 
     // Downstream writer thread: owns the unix write half and `cancel_w`.
-    // `recv()` keeps yielding queued chunks after the drain thread drops `tx`
-    // and only then disconnects, so the loop naturally flushes the entire
-    // remaining queue before teardown. The half-close and cancel byte fire
-    // strictly after all guest data has been delivered downstream.
+    // On guest EOF, `recv()` flushes queued chunks before half-close and cancel.
+    // On overflow, the caller shuts the stream down and interrupts this writer.
     //
     // NOTE: the unix→vsock loop below sets O_NONBLOCK on the shared open file
     // description, so writes here can fail with WouldBlock under downstream
@@ -412,16 +533,21 @@ fn bridge_vsock_unix(vsock: VzSocket, stream: std::os::unix::net::UnixStream) {
     // poll(POLLOUT) instead of erroring out.
     std::thread::spawn(move || {
         let stream_write = stream_clone;
+        let mut bytes_written = 0u64;
         while let Ok(chunk) = rx.recv() {
-            if write_chunk_blocking(&stream_write, &chunk).is_err() {
+            if write_chunk_blocking(&stream_write, &chunk.bytes).is_err() {
                 break;
             }
+            bytes_written += chunk.bytes.len() as u64;
         }
+        tracing::debug!(bytes_written, "vsock proxy downstream writer ended");
         let _ = stream_write.shutdown(std::net::Shutdown::Write);
-        unsafe {
-            libc::write(cancel_w, c"".as_ptr() as *const libc::c_void, 1);
-            libc::close(cancel_w);
+        if !overflow_cancelled_writer.load(std::sync::atomic::Ordering::Relaxed) {
+            unsafe {
+                libc::write(cancel_w, c"".as_ptr() as *const libc::c_void, 1);
+            }
         }
+        unsafe { libc::close(cancel_w) };
     });
 
     // unix → vsock: poll-based so the cancellation pipe can interrupt it.
@@ -448,6 +574,9 @@ fn bridge_vsock_unix(vsock: VzSocket, stream: std::os::unix::net::UnixStream) {
             /// Unix read error, vsock write failure, poll error, or
             /// cancel-pipe wake: tear down both directions.
             Teardown,
+            /// The userspace queue filled; cancel both sides so the connection
+            /// fails instead of retaining unbounded memory or losing bytes.
+            Overflow,
         }
 
         let mut buf = [0u8; 65536];
@@ -470,7 +599,19 @@ fn bridge_vsock_unix(vsock: VzSocket, stream: std::os::unix::net::UnixStream) {
             }
 
             if fds[1].revents & libc::POLLIN != 0 {
-                break ExitCause::Teardown;
+                let mut cancel = [0u8; 1];
+                let n = unsafe {
+                    libc::read(
+                        cancel_r,
+                        cancel.as_mut_ptr() as *mut libc::c_void,
+                        cancel.len(),
+                    )
+                };
+                break if n == 1 && cancel[0] == 1 {
+                    ExitCause::Overflow
+                } else {
+                    ExitCause::Teardown
+                };
             }
 
             if fds[0].revents != 0 {
@@ -550,6 +691,13 @@ fn bridge_vsock_unix(vsock: VzSocket, stream: std::os::unix::net::UnixStream) {
                 // weaken this path.
                 unsafe { libc::shutdown(vsock_write.as_raw_fd(), libc::SHUT_RDWR) };
             }
+            ExitCause::Overflow => {
+                overflow_cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+                unsafe {
+                    libc::shutdown(vsock_write.as_raw_fd(), libc::SHUT_RDWR);
+                    libc::shutdown(stream_fd, libc::SHUT_RDWR);
+                }
+            }
         }
         unsafe { libc::close(cancel_r) };
         drop(stream);
@@ -606,6 +754,17 @@ mod tests {
     use super::*;
     use speck_core::VmState;
     use std::time::Duration;
+
+    fn wait_for_bridge_queue_bytes(expected: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while BRIDGE_GLOBAL_QUEUED_BYTES.load(std::sync::atomic::Ordering::Relaxed) != expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bridge queue reservations did not return to {expected} bytes"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     #[ignore = "requires com.apple.security.virtualization entitlement + signed binary"]
@@ -709,6 +868,94 @@ mod tests {
         bridge.join().expect("bridge thread panicked");
     }
 
+    #[test]
+    fn bridge_forwards_small_guest_response_before_guest_eof() {
+        use std::io::{Read, Write};
+        use std::os::unix::io::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (mut guest_end, vsock_end) = UnixStream::pair().expect("fake vsock socketpair");
+        let vsock = unsafe { VzSocket::from_raw_fd(vsock_end.into_raw_fd()) };
+        let (bridge_end, mut client_end) = UnixStream::pair().expect("downstream socketpair");
+        client_end
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set client read timeout");
+        let bridge = std::thread::spawn(move || bridge_vsock_unix(vsock, bridge_end));
+
+        guest_end
+            .write_all(b"OK")
+            .expect("guest response write failed");
+        let mut response = [0u8; 2];
+        client_end
+            .read_exact(&mut response)
+            .expect("bridge waited for a full chunk or EOF before forwarding");
+        assert_eq!(&response, b"OK");
+
+        drop(guest_end);
+        let mut tail = Vec::new();
+        client_end
+            .read_to_end(&mut tail)
+            .expect("client read after guest EOF failed");
+        assert!(tail.is_empty());
+        bridge.join().expect("bridge thread panicked");
+    }
+
+    #[test]
+    fn bridge_cancels_when_slow_consumer_exceeds_queue_budget() {
+        use std::io::Write;
+        use std::os::unix::io::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (mut fw_writer, vsock_end) = UnixStream::pair().expect("fake vsock socketpair");
+        let vsock = unsafe { VzSocket::from_raw_fd(vsock_end.into_raw_fd()) };
+        let (bridge_end, client_end) = UnixStream::pair().expect("downstream socketpair");
+        let sndbuf: libc::c_int = 8192;
+        let rc = unsafe {
+            libc::setsockopt(
+                bridge_end.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &sndbuf as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "setsockopt(SO_SNDBUF=8192) failed");
+
+        let queued_before = BRIDGE_GLOBAL_QUEUED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let bridge = std::thread::spawn(move || {
+            bridge_vsock_unix(vsock, bridge_end);
+            let _ = done_tx.send(());
+        });
+        let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let chunk = [0x5a; 65536];
+            for _ in 0..512 {
+                // 32 MiB, twice the queue budget
+                if let Err(e) = fw_writer.write_all(&chunk) {
+                    let _ = writer_done_tx.send(Err(e));
+                    return;
+                }
+            }
+            let _ = writer_done_tx.send(Ok(()));
+        });
+
+        let write_result = writer_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("overflow did not unblock fake guest writer");
+        assert!(
+            write_result.is_err(),
+            "overflow must cancel the guest stream"
+        );
+        writer.join().expect("fake guest writer panicked");
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("overflow did not cancel both bridge directions");
+        bridge.join().expect("bridge thread panicked");
+        drop(client_end);
+        wait_for_bridge_queue_bytes(queued_before);
+    }
+
     /// Regression test for half-close semantics on the unix→vsock direction.
     ///
     /// A docker CLI half-close (`CloseWrite` after stdin EOF on `exec -i` /
@@ -783,6 +1030,115 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("bridge did not tear down within 5s after guest EOF");
         bridge.join().expect("bridge thread panicked");
+    }
+
+    /// Reproducible slow-consumer pressure fixture. Set `SPECK_PRESSURE_MIB`
+    /// to 2, 4, or 16 and `SPECK_PRESSURE_STREAMS` to 1, 10, or 100. Each
+    /// socketpair guest writes the selected payload while its client does not
+    /// read. The 100 × 4 MiB case offers 400 MiB and exercises global cancel.
+    /// Run with `cargo test -p speck-vz --lib bridge_slow_consumer_pressure_measurement
+    /// -- --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "run explicitly with SPECK_PRESSURE_MIB and SPECK_PRESSURE_STREAMS; up to 256 MiB queue budget"]
+    fn bridge_slow_consumer_pressure_measurement() {
+        use std::io::Write;
+        use std::os::unix::io::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        fn snapshot() -> (usize, usize, usize) {
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+            let mut task_info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+            let task_info_bytes = unsafe {
+                libc::proc_pidinfo(
+                    std::process::id() as libc::c_int,
+                    libc::PROC_PIDTASKINFO,
+                    0,
+                    &mut task_info as *mut _ as *mut libc::c_void,
+                    std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int,
+                )
+            };
+            let thread_count =
+                if task_info_bytes as usize >= std::mem::size_of::<libc::proc_taskinfo>() {
+                    task_info.pti_threadnum.max(0) as usize
+                } else {
+                    0
+                };
+            let fd_count = std::fs::read_dir("/dev/fd").unwrap().count();
+            (usage.ru_maxrss as usize, thread_count, fd_count)
+        }
+
+        let mib = std::env::var("SPECK_PRESSURE_MIB")
+            .unwrap_or_else(|_| "4".into())
+            .parse::<usize>()
+            .expect("SPECK_PRESSURE_MIB must be 2, 4, or 16");
+        let streams = std::env::var("SPECK_PRESSURE_STREAMS")
+            .unwrap_or_else(|_| "1".into())
+            .parse::<usize>()
+            .expect("SPECK_PRESSURE_STREAMS must be 1, 10, or 100");
+        assert!(
+            matches!(mib, 2 | 4 | 16),
+            "SPECK_PRESSURE_MIB must be 2, 4, or 16"
+        );
+        assert!(
+            matches!(streams, 1 | 10 | 100),
+            "SPECK_PRESSURE_STREAMS must be 1, 10, or 100"
+        );
+        assert!(
+            mib != 16 || streams <= 10,
+            "16 MiB × 100 streams would allocate 1.6 GiB"
+        );
+        let per_stream = mib * 1024 * 1024;
+        let baseline = snapshot();
+        let queued_before = BRIDGE_GLOBAL_QUEUED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+        let mut bridges = Vec::with_capacity(streams);
+        let mut clients = Vec::with_capacity(streams);
+        let mut accepted_streams = 0;
+        for _ in 0..streams {
+            let (mut fw_writer, vsock_end) = UnixStream::pair().unwrap();
+            let vsock = unsafe { VzSocket::from_raw_fd(vsock_end.into_raw_fd()) };
+            let (bridge_end, client_end) = UnixStream::pair().unwrap();
+            let bridge = std::thread::spawn(move || bridge_vsock_unix(vsock, bridge_end));
+            if fw_writer.write_all(&vec![0x5a; per_stream]).is_ok() {
+                accepted_streams += 1;
+            }
+            drop(fw_writer);
+            bridges.push(bridge);
+            clients.push(client_end);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let (rss, threads, fds) = snapshot();
+        println!(
+            "PRESSURE guest streams={streams} mib_per_stream={mib} attempted_payload={} accepted_streams={accepted_streams} maxrss_bytes={} maxrss_delta_bytes={} threads={} thread_delta={} fds={} fd_delta={}",
+            streams * per_stream,
+            rss,
+            rss.saturating_sub(baseline.0),
+            threads,
+            threads.saturating_sub(baseline.1),
+            fds,
+            fds.saturating_sub(baseline.2)
+        );
+        let cancelled_streams = streams - accepted_streams;
+        let total_payload = streams * per_stream;
+        assert_eq!(
+            cancelled_streams > 0,
+            total_payload > BRIDGE_GLOBAL_QUEUE_BYTES,
+            "global queue budget cancellation did not match the offered payload"
+        );
+        drop(clients); // force downstream EPIPE and cancel each bridge
+        for bridge in bridges {
+            bridge.join().unwrap();
+        }
+        wait_for_bridge_queue_bytes(queued_before);
+        let (_, _, fds_after) = snapshot();
+        assert!(
+            fds_after <= baseline.2 + 1,
+            "bridge descriptors leaked: baseline={}, after={fds_after}",
+            baseline.2
+        );
+        println!(
+            "PRESSURE guest recovery streams={streams} fds_after={fds_after} fds_baseline={}",
+            baseline.2
+        );
     }
 
     #[test]

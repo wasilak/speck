@@ -113,7 +113,7 @@ struct RunArgs {
     image: String,
     #[arg(trailing_var_arg = true)]
     cmd: Vec<String>,
-    #[arg(short = 'p')]
+    #[arg(long = "publish")]
     port: Vec<String>,
     #[arg(short = 'v')]
     volume: Vec<String>,
@@ -121,6 +121,10 @@ struct RunArgs {
     env: Vec<String>,
     #[arg(short = 'd')]
     detach: bool,
+    #[arg(short = 'i')]
+    interactive: bool,
+    #[arg(short = 't')]
+    tty: bool,
 }
 
 #[derive(Parser)]
@@ -128,8 +132,10 @@ struct ExecArgs {
     container: String,
     #[arg(trailing_var_arg = true)]
     cmd: Vec<String>,
-    #[arg(long)]
+    #[arg(short = 't', long)]
     tty: bool,
+    #[arg(short = 'i')]
+    interactive: bool,
 }
 
 #[derive(Parser)]
@@ -147,7 +153,7 @@ struct RmArgs {
 struct BuildArgs {
     #[arg(default_value = ".")]
     context: PathBuf,
-    #[arg(long)]
+    #[arg(short = 't', long)]
     tag: Option<String>,
     #[arg(long)]
     dockerfile: Option<String>,
@@ -179,6 +185,14 @@ pub struct DoctorArgs {
 pub enum DoctorSubcommand {
     /// Trace DNS resolution for a hostname through the full guest DNS path
     Dns { hostname: String },
+    /// Compare DNS, TCP and TLS reachability across the host and guest
+    Network {
+        hostname: String,
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+        #[arg(long)]
+        container: Option<String>,
+    },
 }
 
 #[derive(Parser)]

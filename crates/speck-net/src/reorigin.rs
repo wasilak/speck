@@ -4,8 +4,9 @@ use std::time::Instant;
 use smoltcp::iface::{SocketHandle, SocketSet};
 use smoltcp::socket::tcp;
 use smoltcp::wire::{IpAddress, IpEndpoint};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::connector;
 use crate::device::SynInfo;
@@ -31,48 +32,64 @@ struct BridgeState {
     h2g_rx: mpsc::Receiver<Vec<u8>>,
     /// Chunk partially consumed into smoltcp TX last cycle (offset = bytes already sent).
     h2g_overflow: Option<(Vec<u8>, usize)>,
+    host_eof: bool,
 
-    g2h_tx: mpsc::Sender<Vec<u8>>,
+    g2h_tx: Option<mpsc::Sender<Vec<u8>>>,
     /// Data read from smoltcp RX that didn't fit in g2h_tx (channel was full).
     g2h_stash: Option<Vec<u8>>,
+    writer_task: tokio::task::JoinHandle<()>,
 }
 
 impl BridgeState {
-    fn new(stream: tokio::net::TcpStream) -> Self {
+    fn new(stream: tokio::net::TcpStream, wake: Arc<Notify>) -> Self {
         let (h2g_tx, h2g_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAP);
         let (g2h_tx, mut g2h_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAP);
 
         let (mut read_half, mut write_half) = stream.into_split();
 
         // H2G: read from the host TCP stream and enqueue for the poll loop.
+        let reader_wake = wake.clone();
         tokio::spawn(async move {
             let mut buf = vec![0u8; CHUNK_SIZE];
             loop {
-                match read_half.read(&mut buf).await {
+                let result = tokio::select! {
+                    _ = h2g_tx.closed() => break,
+                    result = read_half.read(&mut buf) => result,
+                };
+                match result {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if h2g_tx.send(buf[..n].to_vec()).await.is_err() {
                             break; // poll loop dropped h2g_rx → bridge torn down
                         }
+                        reader_wake.notify_one();
                     }
                 }
             }
+            drop(h2g_tx);
+            reader_wake.notify_one();
         });
 
         // G2H: drain the g2h channel and write to the host TCP stream.
-        tokio::spawn(async move {
+        let writer_task = tokio::spawn(async move {
             while let Some(data) = g2h_rx.recv().await {
+                wake.notify_one();
                 if write_half.write_all(&data).await.is_err() {
                     break;
                 }
             }
+            drop(g2h_rx);
+            let _ = write_half.shutdown().await;
+            wake.notify_one();
         });
 
         BridgeState {
             h2g_rx,
             h2g_overflow: None,
-            g2h_tx,
+            host_eof: false,
+            g2h_tx: Some(g2h_tx),
             g2h_stash: None,
+            writer_task,
         }
     }
 
@@ -119,9 +136,15 @@ impl BridgeState {
     /// Drain smoltcp's RX buffer into the g2h channel.
     /// Returns `true` when the G2H TCP writer task has exited.
     fn poll_g2h(&mut self, socket: &mut tcp::Socket) -> bool {
+        let Some(tx) = &self.g2h_tx else {
+            return false;
+        };
+        if tx.is_closed() {
+            return true;
+        }
         // Retry stashed data that didn't fit in the channel last cycle.
         if let Some(data) = self.g2h_stash.take() {
-            match self.g2h_tx.try_send(data) {
+            match tx.try_send(data) {
                 Ok(_) => {}
                 Err(mpsc::error::TrySendError::Full(d)) => {
                     self.g2h_stash = Some(d);
@@ -135,7 +158,7 @@ impl BridgeState {
             let mut buf = vec![0u8; CHUNK_SIZE];
             match socket.recv_slice(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => match self.g2h_tx.try_send(buf[..n].to_vec()) {
+                Ok(n) => match tx.try_send(buf[..n].to_vec()) {
                     Ok(_) => {}
                     Err(mpsc::error::TrySendError::Full(d)) => {
                         self.g2h_stash = Some(d);
@@ -146,11 +169,17 @@ impl BridgeState {
                 Err(_) => break,
             }
         }
+        if !socket.may_recv() && self.g2h_stash.is_none() {
+            // Guest FIN: finish queued writes and half-close the host stream.
+            // Its read half remains live for the response.
+            self.g2h_tx.take();
+        }
         false
     }
 }
 
 pub(crate) struct ReoriginBridge {
+    wake: Arc<Notify>,
     bridges: HashMap<SocketHandle, BridgeState>,
     /// Async connects in flight. Each resolves to a tokio TcpStream (or error).
     pending: HashMap<SocketHandle, oneshot::Receiver<std::io::Result<tokio::net::TcpStream>>>,
@@ -164,6 +193,7 @@ pub(crate) struct ReoriginBridge {
 impl ReoriginBridge {
     pub fn new(mtu: u16) -> Self {
         Self {
+            wake: Arc::new(Notify::new()),
             bridges: HashMap::new(),
             pending: HashMap::new(),
             preconnected: HashMap::new(),
@@ -189,7 +219,8 @@ impl ReoriginBridge {
                     self.pending.remove(&handle);
                     let socket = sockets.get_mut::<tcp::Socket>(handle);
                     if socket.is_open() {
-                        self.bridges.insert(handle, BridgeState::new(stream));
+                        self.bridges
+                            .insert(handle, BridgeState::new(stream, self.wake.clone()));
                     } else {
                         socket.close(); // guest closed while we were connecting
                     }
@@ -215,18 +246,25 @@ impl ReoriginBridge {
         for handle in handles {
             let socket = sockets.get_mut::<tcp::Socket>(handle);
             if !socket.is_open() {
-                self.bridges.remove(&handle);
+                if let Some(bridge) = self.bridges.remove(&handle)
+                    && socket.state() != tcp::State::TimeWait
+                    && bridge.g2h_tx.is_some()
+                {
+                    bridge.writer_task.abort();
+                }
                 socket.close();
                 continue;
             }
 
             let bridge = self.bridges.get_mut(&handle).unwrap();
-            let h2g_done = bridge.poll_h2g(socket);
-            let g2h_done = bridge.poll_g2h(socket);
-
-            if h2g_done || g2h_done {
-                self.bridges.remove(&handle);
+            if !bridge.host_eof && bridge.poll_h2g(socket) {
+                bridge.host_eof = true;
+                // Host FIN closes only the guest-facing transmit half.
                 socket.close();
+            }
+            if bridge.poll_g2h(socket) {
+                self.bridges.remove(&handle);
+                socket.abort();
             }
         }
     }
@@ -284,7 +322,8 @@ impl ReoriginBridge {
         for (handle, endpoint, remote) in new_connections {
             if let Some((stream, _)) = remote.and_then(|r| self.preconnected.remove(&(endpoint, r)))
             {
-                self.bridges.insert(handle, BridgeState::new(stream));
+                self.bridges
+                    .insert(handle, BridgeState::new(stream, self.wake.clone()));
                 continue;
             }
 
@@ -311,9 +350,13 @@ impl ReoriginBridge {
         self.preconnected.len()
     }
 
-    /// Whether any bridge, fallback connect or pre-connected stream is live.
-    pub fn is_active(&self) -> bool {
-        !self.bridges.is_empty() || !self.pending.is_empty() || !self.preconnected.is_empty()
+    /// Connections in setup still need timer polling. Established bridges signal their own readiness.
+    pub fn needs_polling(&self) -> bool {
+        !self.pending.is_empty() || !self.preconnected.is_empty()
+    }
+
+    pub fn notifier(&self) -> Arc<Notify> {
+        self.wake.clone()
     }
 
     /// Whether `handle` is still referenced by an active bridge or pending connect.
@@ -324,4 +367,161 @@ impl ReoriginBridge {
 
 fn endpoint(addr: std::net::SocketAddrV4) -> IpEndpoint {
     IpEndpoint::new(IpAddress::Ipv4(*addr.ip()), addr.port())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "measure 1, 10 or 100 stalled TCP consumers with SPECK_PRESSURE_STREAMS"]
+    async fn reorigin_slow_consumer_pressure_measurement() {
+        fn snapshot() -> (usize, usize, usize) {
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+            let mut task: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+            assert_eq!(
+                unsafe {
+                    libc::proc_pidinfo(
+                        std::process::id() as libc::c_int,
+                        libc::PROC_PIDTASKINFO,
+                        0,
+                        (&mut task as *mut libc::proc_taskinfo).cast(),
+                        size,
+                    )
+                },
+                size
+            );
+            (
+                usage.ru_maxrss as usize,
+                task.pti_threadnum as usize,
+                std::fs::read_dir("/dev/fd").unwrap().count(),
+            )
+        }
+        let streams: usize = std::env::var("SPECK_PRESSURE_STREAMS")
+            .unwrap_or_else(|_| "1".into())
+            .parse()
+            .unwrap();
+        assert!(matches!(streams, 1 | 10 | 100));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let baseline = snapshot();
+        let payload = vec![0x5a; 2 * 1024 * 1024];
+        let wake = Arc::new(Notify::new());
+        let mut bridges = Vec::new();
+        let mut hosts = Vec::new();
+        for _ in 0..streams {
+            let mut host = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (guest, _) = listener.accept().await.unwrap();
+            bridges.push(BridgeState::new(guest, wake.clone()));
+            host.write_all(&payload).await.unwrap();
+            hosts.push(host);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let measured = snapshot();
+        let mut queued = 0;
+        for bridge in &mut bridges {
+            while let Ok(chunk) = bridge.h2g_rx.try_recv() {
+                assert!(chunk.iter().all(|byte| *byte == 0x5a));
+                queued += chunk.len();
+            }
+        }
+        assert_eq!(queued, payload.len() * streams);
+        println!(
+            "PRESSURE reorigin streams={streams} queued_bytes={queued} maxrss_delta_bytes={} thread_delta={} fd_delta={}",
+            measured.0.saturating_sub(baseline.0),
+            measured.1.saturating_sub(baseline.1),
+            measured.2.saturating_sub(baseline.2)
+        );
+        drop(bridges);
+        drop(hosts);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while snapshot().2 > baseline.2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(snapshot().2 <= baseline.2);
+        println!("PRESSURE reorigin recovery fds={}", snapshot().2);
+    }
+
+    #[tokio::test]
+    async fn established_bridge_notifies_on_host_data_and_eof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut host = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (guest, _) = listener.accept().await.unwrap();
+        let wake = Arc::new(Notify::new());
+        let mut bridge = BridgeState::new(guest, wake.clone());
+        host.write_all(b"echo").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified())
+            .await
+            .unwrap();
+        assert_eq!(bridge.h2g_rx.try_recv().unwrap(), b"echo");
+        host.shutdown().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified())
+            .await
+            .unwrap();
+        assert!(matches!(
+            bridge.h2g_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        bridge
+            .g2h_tx
+            .as_ref()
+            .unwrap()
+            .send(b"after FIN".to_vec())
+            .await
+            .unwrap();
+        let mut reply = [0; 9];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            host.read_exact(&mut reply),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&reply, b"after FIN");
+    }
+
+    #[tokio::test]
+    async fn guest_receive_eof_flushes_host_write_half_without_stopping_reads() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut host = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (guest, _) = listener.accept().await.unwrap();
+        let wake = Arc::new(Notify::new());
+        let mut bridge = BridgeState::new(guest, wake);
+        bridge
+            .g2h_tx
+            .as_ref()
+            .unwrap()
+            .send(b"request".to_vec())
+            .await
+            .unwrap();
+        // A socket with no readable half models the drained receive queue after FIN.
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 1024]),
+            tcp::SocketBuffer::new(vec![0; 1024]),
+        );
+        assert!(!socket.may_recv());
+        assert!(!bridge.poll_g2h(&mut socket));
+        let mut request = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            host.read_to_end(&mut request),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(request, b"request");
+        host.write_all(b"response").await.unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(1), bridge.h2g_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, b"response");
+    }
 }

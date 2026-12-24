@@ -3,7 +3,7 @@ use std::path::Path;
 use anstream::println;
 
 use crate::docker_client::DockerClient;
-use crate::theme::NEON_CYAN;
+use crate::theme;
 
 pub async fn run_stop(container: &str, speck_home: &Path) -> anyhow::Result<()> {
     let sock_path = speck_home.join("speck.sock");
@@ -13,7 +13,11 @@ pub async fn run_stop(container: &str, speck_home: &Path) -> anyhow::Result<()> 
         .post_empty(&format!("/containers/{}/stop", container))
         .await?;
 
-    println!("{NEON_CYAN}Container {} stopped\x1b[0m", container);
+    println!(
+        "Container {} {}",
+        container,
+        theme::paint("stopped", theme::GREEN, theme::stdout_color())
+    );
 
     Ok(())
 }

@@ -15,9 +15,17 @@ mod shell;
 mod size;
 mod theme;
 
+fn command_name() -> &'static str {
+    let executable = PathBuf::from(std::env::args_os().next().unwrap_or_default());
+    match executable.file_name().and_then(|name| name.to_str()) {
+        Some("speck") => "speck",
+        _ => "spk",
+    }
+}
+
 #[derive(Parser)]
 #[command(
-    name = "spk",
+    name = command_name(),
     version,
     about = "Ultra-fast container runtime for Apple Silicon"
 )]
@@ -242,6 +250,10 @@ struct RunArgs {
     env: Vec<String>,
     #[arg(short = 'd')]
     detach: bool,
+    #[arg(short = 'i')]
+    interactive: bool,
+    #[arg(short = 't')]
+    tty: bool,
 }
 
 #[derive(Parser)]
@@ -249,8 +261,10 @@ struct ExecArgs {
     container: String,
     #[arg(trailing_var_arg = true)]
     cmd: Vec<String>,
-    #[arg(long)]
+    #[arg(short = 't', long)]
     tty: bool,
+    #[arg(short = 'i')]
+    interactive: bool,
 }
 
 #[derive(Parser)]
@@ -271,7 +285,7 @@ struct RmArgs {
 struct BuildArgs {
     #[arg(default_value = ".")]
     context: PathBuf,
-    #[arg(long)]
+    #[arg(short = 't', long)]
     tag: Option<String>,
     #[arg(long)]
     dockerfile: Option<String>,
@@ -303,6 +317,14 @@ pub struct DoctorArgs {
 pub enum DoctorSubcommand {
     /// Trace DNS resolution for a hostname through the full guest DNS path
     Dns { hostname: String },
+    /// Compare DNS, TCP and TLS reachability across the host and guest
+    Network {
+        hostname: String,
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+        #[arg(long)]
+        container: Option<String>,
+    },
 }
 
 #[derive(Parser)]
@@ -327,6 +349,8 @@ pub struct InitArgs {
 
 fn init_tracing(log_level: &str) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(theme::stderr_color())
         .with_env_filter(EnvFilter::try_new(log_level)?)
         .try_init()
         .map_err(|err| anyhow::anyhow!(err))
@@ -723,7 +747,11 @@ async fn main() -> anyhow::Result<()> {
                     } else {
                         "running"
                     };
-                    println!("Speck{} is already {state}.", profile.display_suffix());
+                    println!(
+                        "Speck{} is already {}.",
+                        profile.display_suffix(),
+                        theme::format_status(state)
+                    );
                     if !saved.is_empty() {
                         println!("Run `spk restart` to apply the new settings.");
                     }
@@ -747,7 +775,10 @@ async fn main() -> anyhow::Result<()> {
                         None => commands::up::wait_for_socket(&sock, args.timeout).await,
                     };
                     if let Err(e) = ready {
-                        eprintln!("error: {e}");
+                        eprintln!(
+                            "{} {e}",
+                            theme::paint("error:", theme::RED, theme::stderr_color())
+                        );
                         std::process::exit(1);
                     }
                 }
@@ -780,7 +811,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Run(args) => {
             init_tracing(&default_tracing_filter())?;
-            commands::run::run_run(args, &speck_home).await?
+            let code = commands::run::run_run(args, &speck_home).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Commands::Ps => {
             init_tracing(&default_tracing_filter())?;
@@ -788,7 +822,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Exec(args) => {
             init_tracing(&default_tracing_filter())?;
-            commands::exec::run_exec(args, &speck_home).await?
+            let code = commands::exec::run_exec(args, &speck_home).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
         }
         Commands::Stop(args) => {
             init_tracing(&default_tracing_filter())?;

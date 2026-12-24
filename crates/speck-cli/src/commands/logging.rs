@@ -108,6 +108,7 @@ pub fn init_daemon_logging(
     let (non_blocking, guard) = tracing_appender::non_blocking(appender);
     tracing_subscriber::fmt()
         .with_writer(non_blocking)
+        .with_ansi(false)
         .with_env_filter(EnvFilter::try_new(log_level)?)
         .try_init()
         .map_err(|e| anyhow::anyhow!(e))?;
