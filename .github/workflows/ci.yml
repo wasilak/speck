@@ -100,4 +100,6 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -Dwarnings
 
       - name: cargo test
+        env:
+          RUST_TEST_THREADS: '0'
         run: cargo test --workspace
