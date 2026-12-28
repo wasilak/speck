@@ -23,14 +23,14 @@ use crate::UpArgs;
 use crate::config::{EffectiveConfig, EffectiveVmConfig};
 use crate::docker_client::DockerClient;
 use crate::shell::{self, EnvShell};
-use crate::theme::{NEON_CYAN, RESET};
+use crate::theme;
 
 const ROOTFS_VERSION: &str = "1.5.0";
 const ROOTFS_BACKEND: &str = "moby";
 const KATA_VERSION: &str = "3.32.0";
 const KATA_KERNEL_FILE: &str = "vmlinux-6.18.35-197";
 pub(crate) const KATA_INITRD_FILE: &str = "kata-alpine-3.22.initrd";
-const INITRD_VERSION: &str = "1.5.2";
+const INITRD_VERSION: &str = "1.6.0";
 
 /// Returns true when running interactively (stderr is a TTY and not launched as
 /// a launchd daemon). Used to decide whether to show curl progress bars.
@@ -201,8 +201,9 @@ pub fn daemonize(speck_home: &Path, binary: &Path) -> anyhow::Result<()> {
         format!(" -p {}", profile.name)
     };
     println!(
-        "{NEON_CYAN}Speck daemon registered{} — VM is starting in the background.{RESET}",
-        profile.display_suffix()
+        "Speck daemon registered{} — VM is {} in the background.",
+        profile.display_suffix(),
+        theme::format_status("starting")
     );
     println!("  Follow boot:  spk{p} logs --follow");
     println!("  Check status: spk{p} status");
@@ -254,8 +255,9 @@ pub fn start_detached(speck_home: &Path, binary: &Path) -> anyhow::Result<std::p
         format!(" -p {}", profile.name)
     };
     println!(
-        "{NEON_CYAN}Speck{} is starting in the background (autostart off).{RESET}",
-        profile.display_suffix()
+        "Speck{} is {} in the background (autostart off).",
+        profile.display_suffix(),
+        theme::format_status("starting")
     );
     println!("  Follow boot:  spk{p} logs --follow");
     println!("  To stop:      spk{p} stop");
@@ -1090,8 +1092,9 @@ pub async fn run_up(
     });
 
     spinner.finish_with_message(format!(
-        "{NEON_CYAN}Speck{} is running{RESET}",
-        crate::profile::current().display_suffix()
+        "Speck{} is {}",
+        crate::profile::current().display_suffix(),
+        theme::paint("running", theme::GREEN, theme::stderr_color())
     ));
 
     println!();
@@ -1505,8 +1508,9 @@ pub async fn wait_until_ready(
 
         if client.ping().await {
             eprintln!(
-                "Speck{} is ready.",
-                crate::profile::current().display_suffix()
+                "Speck{} is {}.",
+                crate::profile::current().display_suffix(),
+                theme::paint("ready", theme::GREEN, theme::stderr_color())
             );
             return Ok(());
         }

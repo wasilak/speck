@@ -1,4 +1,4 @@
-# Speck (`spk`)
+# Speck (`speck` or `spk`)
 
 **An ultra-fast container runtime for Apple Silicon that never loses the network.**
 
@@ -19,6 +19,9 @@ Speck routes raw L2 frames through a user-space TCP/IP stack that re-originates 
 
 ## Install
 
+Both names run the same signed executable and share profiles, settings and the VM.
+If your release only includes `spk`, use that name in the examples below.
+
 ```bash
 brew install wasilak/tap/speck
 ```
@@ -36,7 +39,7 @@ git clone https://github.com/wasilak/speck
 cd speck
 cargo build --release --package speck-cli --target aarch64-apple-darwin
 cargo xtask sign release
-cp target/aarch64-apple-darwin/release/spk /usr/local/bin/spk
+cp -P target/aarch64-apple-darwin/release/{spk,speck} /usr/local/bin/
 ```
 
 ## Usage (same as colima)
@@ -302,7 +305,14 @@ spk ps                  # list running containers
 spk build -t myapp .    # build an image with BuildKit
 spk dashboard           # live TUI (VM stats, containers, logs)
 spk completion zsh      # shell completion (zsh/bash/fish)
+spk doctor network registry.example.com --container myapp
 ```
+
+`doctor network` compares DNS, TCP and TLS checks on the Mac and inside the
+VM. Use `--port` for a different TLS port and `--container` to check an existing
+container. TLS checks use the available `curl` or `wget` and report skipped
+checks when a suitable tool is missing. The DNS-only command remains available
+as `spk doctor dns`.
 
 ## Docker CLI compatibility
 

@@ -10,7 +10,10 @@ class Speck < Formula
 
   def install
     bin.install "spk"
+    bin.install_symlink "spk" => "speck"
     generate_completions_from_executable(bin/"spk", "completion")
+    # Older archives generate spk completions even when invoked as speck.
+    generate_completions_from_executable(bin/"speck", "completion") if File.symlink?("speck")
   end
 
   def caveats
@@ -30,5 +33,6 @@ class Speck < Formula
 
   test do
     assert_match version.to_s, shell_output("#{bin}/spk --version")
+    assert_match version.to_s, shell_output("#{bin}/speck --version")
   end
 end

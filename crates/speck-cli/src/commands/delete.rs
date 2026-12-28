@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anstream::println;
 
-use crate::theme::NEON_CYAN;
+use crate::theme;
 
 /// Files and directories that make up the VM instance. Downloaded kernel and
 /// initrd files, `config.yaml` and logs are kept, like colima keeps its image
@@ -74,8 +74,9 @@ pub async fn run_delete(
             anyhow::bail!("failed to remove {}: {e}", speck_home.display());
         }
         println!(
-            "{NEON_CYAN}Speck profile \"{}\" deleted.\x1b[0m",
-            profile.name
+            "Speck profile \"{}\" {}.",
+            profile.name,
+            theme::paint("deleted", theme::GREEN, theme::stdout_color())
         );
         return Ok(true);
     }
@@ -94,6 +95,9 @@ pub async fn run_delete(
         }
     }
 
-    println!("{NEON_CYAN}Speck VM deleted.\x1b[0m");
+    println!(
+        "Speck VM {}.",
+        theme::paint("deleted", theme::GREEN, theme::stdout_color())
+    );
     Ok(true)
 }

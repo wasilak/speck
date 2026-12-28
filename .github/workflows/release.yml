@@ -21,6 +21,9 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
+      - name: Install build tools
+        run: brew install protobuf zstd
+
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
@@ -38,12 +41,15 @@ jobs:
 
       - name: Verify entitlement
         run: |
-          codesign -d --entitlements - target/aarch64-apple-darwin/release/spk | grep -q "com.apple.security.virtualization"
+          ENTITLEMENTS=$(codesign -d --entitlements - target/aarch64-apple-darwin/release/spk 2>&1)
+          grep -q "com.apple.security.virtualization" <<< "$ENTITLEMENTS"
 
       - name: Stage package payload
         run: |
           mkdir -p packaging/pkg-root/usr/local/bin
           cp target/aarch64-apple-darwin/release/spk packaging/pkg-root/usr/local/bin/
+          ln -s spk packaging/pkg-root/usr/local/bin/speck
+          packaging/pkg-root/usr/local/bin/speck --version
 
       - name: Build .pkg installer
         run: |
@@ -57,7 +63,7 @@ jobs:
       - name: Create binary archive
         run: |
           tar -czf "dist/spk-${GITHUB_REF_NAME}-aarch64-apple-darwin.tar.gz" \
-            -C target/aarch64-apple-darwin/release spk
+            -C packaging/pkg-root/usr/local/bin spk speck
 
       - name: Create full distribution archive
         run: |
@@ -69,13 +75,19 @@ jobs:
       - name: Generate release notes
         id: notes
         run: |
-          PREV_TAG=$(git describe --tags --abbrev=0 HEAD~1 2>/dev/null || echo "")
+          PREV_TAG=$(git tag --merged HEAD^ --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { print; exit }')
           if [ -n "$PREV_TAG" ]; then
-            echo "changes<<EOF" >> "$GITHUB_OUTPUT"
-            git log --oneline --no-decorate "$PREV_TAG..HEAD" >> "$GITHUB_OUTPUT"
-            echo "EOF" >> "$GITHUB_OUTPUT"
+            {
+              echo "previous_tag=$PREV_TAG"
+              echo "changes<<EOF"
+              git log --oneline --no-decorate "$PREV_TAG..HEAD"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
           else
-            echo "changes=Initial release" >> "$GITHUB_OUTPUT"
+            {
+              echo "previous_tag="
+              echo "changes=Initial release"
+            } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Extract guest asset versions from source
@@ -84,19 +96,22 @@ jobs:
           INITRD_VERSION=$(grep 'const INITRD_VERSION' crates/speck-cli/src/commands/up.rs | sed 's/.*"\(.*\)".*/\1/')
           ROOTFS_VERSION=$(grep 'const ROOTFS_VERSION' crates/speck-cli/src/commands/up.rs | sed 's/.*"\(.*\)".*/\1/')
           ROOTFS_BACKEND=$(grep 'const ROOTFS_BACKEND' crates/speck-cli/src/commands/up.rs | sed 's/.*"\(.*\)".*/\1/')
-          echo "initrd_version=$INITRD_VERSION" >> "$GITHUB_OUTPUT"
-          echo "rootfs_version=$ROOTFS_VERSION" >> "$GITHUB_OUTPUT"
-          echo "rootfs_backend=$ROOTFS_BACKEND" >> "$GITHUB_OUTPUT"
+          {
+            echo "initrd_version=$INITRD_VERSION"
+            echo "rootfs_version=$ROOTFS_VERSION"
+            echo "rootfs_backend=$ROOTFS_BACKEND"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Fetch guest assets from existing releases
         run: |
+          set -o pipefail
           mkdir -p dist/assets
           cd dist/assets
 
           # Kernel + base initrd from Kata Containers
           KATA_VERSION="3.32.0"
           echo "Fetching Kata Containers ${KATA_VERSION} kernel + initrd..."
-          curl -sL "https://github.com/kata-containers/kata-containers/releases/download/${KATA_VERSION}/kata-static-${KATA_VERSION}-arm64.tar.zst" | \
+          curl -fsSL "https://github.com/kata-containers/kata-containers/releases/download/${KATA_VERSION}/kata-static-${KATA_VERSION}-arm64.tar.zst" | \
             zstdcat -c | tar --strip-components=5 -xf - \
             ./opt/kata/share/kata-containers/vmlinux-6.18.35-197 \
             ./opt/kata/share/kata-containers/kata-alpine-3.22.initrd
@@ -107,6 +122,9 @@ jobs:
           echo "Fetching speck initrd ${INITRD_VERSION}..."
           curl -fsL -o "speck-initrd-${INITRD_VERSION}-arm64.cpio.gz" \
             "https://github.com/wasilak/speck/releases/download/initrd-${INITRD_VERSION}/speck-initrd-${INITRD_VERSION}-arm64.cpio.gz"
+          curl -fsL -o "speck-initrd-${INITRD_VERSION}-arm64.cpio.gz.sha256" \
+            "https://github.com/wasilak/speck/releases/download/initrd-${INITRD_VERSION}/speck-initrd-${INITRD_VERSION}-arm64.cpio.gz.sha256"
+          shasum -a 256 -c "speck-initrd-${INITRD_VERSION}-arm64.cpio.gz.sha256"
 
           # Rootfs from speck rootfs release
           ROOTFS_VERSION="${{ steps.versions.outputs.rootfs_version }}"
@@ -116,17 +134,30 @@ jobs:
             "https://github.com/wasilak/speck/releases/download/rootfs-${ROOTFS_VERSION}/speck-rootfs-${ROOTFS_VERSION}-${ROOTFS_BACKEND}-arm64.img.gz"
           curl -fsL -o "speck-rootfs-${ROOTFS_VERSION}-${ROOTFS_BACKEND}-arm64.img.sha256" \
             "https://github.com/wasilak/speck/releases/download/rootfs-${ROOTFS_VERSION}/speck-rootfs-${ROOTFS_VERSION}-${ROOTFS_BACKEND}-arm64.img.sha256"
+          ROOTFS_EXPECTED=$(awk '{ print $1 }' "speck-rootfs-${ROOTFS_VERSION}-${ROOTFS_BACKEND}-arm64.img.sha256")
+          ROOTFS_ACTUAL=$(gzip -dc "speck-rootfs-${ROOTFS_VERSION}-${ROOTFS_BACKEND}-arm64.img.gz" | shasum -a 256 | awk '{ print $1 }')
+          test "$ROOTFS_ACTUAL" = "$ROOTFS_EXPECTED"
 
           cd ../..
 
       - name: Create guest assets archive
         run: |
-          tar -czf "dist/speck-guest-assets-${GITHUB_REF_NAME}.tar.gz" -C dist/assets .
+          ARCHIVE="dist/speck-guest-assets-${GITHUB_REF_NAME}.tar.gz"
+          tar -czf "$ARCHIVE" -C dist/assets .
+          tar -tzf "$ARCHIVE" > dist/guest-assets-files.txt
+          grep -Fq "vmlinux-6.18.35-197" dist/guest-assets-files.txt
+          grep -Fq "kata-initrd-base-3.32.0.initrd" dist/guest-assets-files.txt
+          grep -Fq "speck-initrd-${{ steps.versions.outputs.initrd_version }}-arm64.cpio.gz" dist/guest-assets-files.txt
+          grep -Fq "speck-initrd-${{ steps.versions.outputs.initrd_version }}-arm64.cpio.gz.sha256" dist/guest-assets-files.txt
+          grep -Fq "speck-rootfs-${{ steps.versions.outputs.rootfs_version }}-${{ steps.versions.outputs.rootfs_backend }}-arm64.img.gz" dist/guest-assets-files.txt
+          grep -Fq "speck-rootfs-${{ steps.versions.outputs.rootfs_version }}-${{ steps.versions.outputs.rootfs_backend }}-arm64.img.sha256" dist/guest-assets-files.txt
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
+          previous_tag: ${{ steps.notes.outputs.previous_tag }}
           body: |
             ## Changes since last release
 
@@ -136,7 +167,7 @@ jobs:
 
             | File | Description |
             |------|-------------|
-            | `spk-${TAG}-aarch64-apple-darwin.tar.gz` | Signed `spk` binary only |
+            | `spk-${TAG}-aarch64-apple-darwin.tar.gz` | Signed `spk` binary and `speck` symlink |
             | `spk-${TAG}-aarch64-apple-darwin-full.tar.gz` | Signed binary + .pkg installer |
             | `speck-guest-assets-${TAG}.tar.gz` | Kernel, initrd, and rootfs for VM boot |
 

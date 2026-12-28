@@ -15,6 +15,10 @@
 
 use std::io;
 
+const VSOCK_BURST_BYTES: usize = 64 * 1024;
+const VSOCK_BURST_PAUSE: std::time::Duration = std::time::Duration::from_micros(250);
+const VSOCK_FIN_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
 /// Listen on `vsock_port` and proxy each accepted connection to the Unix
 /// domain socket at `unix_path`. Runs indefinitely, handling reconnects.
 ///
@@ -115,7 +119,9 @@ pub fn serve(vsock_port: u32, unix_path: &'static str) -> io::Result<()> {
 
         // Thread A: vsock → unix
         std::thread::spawn(move || {
-            proxy_copy(vsock_a, unix_a);
+            if let Err(err) = proxy_copy(vsock_a, unix_a, false) {
+                eprintln!("sock_forwarder: vsock to unix copy failed: {err}");
+            }
             // Half-close: signal dockerd that no more data is coming from the host.
             unsafe { libc::shutdown(unix_a, libc::SHUT_WR) };
             unsafe { libc::close(vsock_a) };
@@ -124,23 +130,82 @@ pub fn serve(vsock_port: u32, unix_path: &'static str) -> io::Result<()> {
 
         // Thread B: unix → vsock
         std::thread::spawn(move || {
-            proxy_copy(unix_b, vsock_b);
+            // A Linux virtio-vsock write can complete while its transmit queue
+            // still contains bytes. Virtualization.framework can discard that
+            // tail if FIN arrives first. Wait for the queue before half-closing.
+            let shutdown =
+                match proxy_copy(unix_b, vsock_b, true).and_then(|()| wait_vsock_outq(vsock_b)) {
+                    Ok(()) => libc::SHUT_WR,
+                    Err(err) => {
+                        eprintln!("sock_forwarder: unix to vsock copy or drain failed: {err}");
+                        libc::SHUT_RDWR
+                    }
+                };
             // Half-close: send FIN to host so host v→u thread unblocks and sees EOF.
             // shutdown() on a dup'd fd still affects the underlying socket on Linux.
-            unsafe { libc::shutdown(vsock_b, libc::SHUT_WR) };
+            unsafe { libc::shutdown(vsock_b, shutdown) };
             unsafe { libc::close(unix_b) };
             unsafe { libc::close(vsock_b) };
         });
     }
 }
 
+/// Wait for Linux virtio-vsock's outstanding transmit bytes before sending FIN.
+fn wait_vsock_outq(fd: libc::c_int) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let mut pending: libc::c_int = 0;
+        if unsafe { libc::ioctl(fd, libc::TIOCOUTQ, &mut pending) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(err.raw_os_error(), Some(libc::ENOTTY | libc::EOPNOTSUPP)) {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("sock_forwarder: kernel does not expose the vsock transmit queue");
+                }
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if pending == 0 {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "vsock transmit queue did not drain",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+}
+
 /// Copy bytes from `read_fd` to `write_fd` until EOF or error.
-fn proxy_copy(read_fd: libc::c_int, write_fd: libc::c_int) {
+fn proxy_copy(
+    read_fd: libc::c_int,
+    write_fd: libc::c_int,
+    writes_to_vsock: bool,
+) -> io::Result<()> {
     let mut buf = [0u8; 16384];
+    let mut burst = 0usize;
+    let mut paced = false;
     loop {
         let n = unsafe { libc::read(read_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        if n <= 0 {
-            break; // EOF or error
+        if n == 0 {
+            if paced {
+                std::thread::sleep(VSOCK_FIN_PAUSE);
+            }
+            return Ok(());
+        }
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
         let mut written = 0usize;
         while written < n as usize {
@@ -151,10 +216,31 @@ fn proxy_copy(read_fd: libc::c_int, write_fd: libc::c_int) {
                     n as usize - written,
                 )
             };
+            if w == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "socket write returned zero",
+                ));
+            }
             if w < 0 {
-                return; // write error
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
             written += w as usize;
+            if writes_to_vsock {
+                // shortcut: the VZ pump can lose burst data even after the
+                // guest queue drains. Measured on M3 Pro with 1–32 MiB exec
+                // streams; replace when VZ reliably honors transmit credits.
+                burst += w as usize;
+                if burst >= VSOCK_BURST_BYTES {
+                    std::thread::sleep(VSOCK_BURST_PAUSE);
+                    burst = 0;
+                    paced = true;
+                }
+            }
         }
     }
 }
@@ -199,4 +285,34 @@ fn unix_connect(path: &str) -> io::Result<libc::c_int> {
     }
 
     Ok(fd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn transmit_queue_drains_before_half_close() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let payload = vec![b'x'; 16 * 1024];
+        writer.write_all(&payload).unwrap();
+        let mut pending = 0;
+        assert_eq!(
+            unsafe { libc::ioctl(writer.as_raw_fd(), libc::TIOCOUTQ, &mut pending) },
+            0
+        );
+        assert!(pending > 0);
+        let receive = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data).unwrap();
+            data
+        });
+        wait_vsock_outq(writer.as_raw_fd()).unwrap();
+        writer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(receive.join().unwrap(), payload);
+    }
 }

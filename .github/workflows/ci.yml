@@ -49,7 +49,7 @@ jobs:
       # Only speck-guest compiles on Linux — all other crates either require
       # the macOS SDK (objc2, Virtualization.framework) or have an explicit
       # compile_error! guard (speck-core). Full workspace clippy needs a
-      # macOS runner (TODO: add macos-latest job).
+      # macOS runner (the host job below).
       - name: cargo clippy
         run: cargo clippy -p speck-guest --all-targets --target x86_64-unknown-linux-gnu -- -Dwarnings
 
@@ -67,3 +67,37 @@ jobs:
       # the Linux vminitd binary and has no macOS dependencies.
       - name: cargo test
         run: cargo test --target x86_64-unknown-linux-gnu -p speck-guest
+
+  host:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Confirm Apple Silicon runner
+        run: test "$(uname -m)" = arm64
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install protoc
+        run: brew install protobuf
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -Dwarnings
+
+      - name: cargo test
+        run: cargo test --workspace

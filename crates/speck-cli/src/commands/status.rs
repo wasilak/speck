@@ -4,9 +4,10 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use anstream::{print, println};
+use futures::StreamExt as _;
 
 use crate::docker_client::DockerClient;
 use crate::output::{self, Output};
@@ -18,6 +19,10 @@ use crate::theme;
 pub struct Info {
     pub profile: String,
     pub running: bool,
+    /// The daemon answered the control PING request with PONG.
+    pub control_ready: bool,
+    /// Docker's `/_ping` result, independent from daemon control liveness.
+    pub docker_ready: bool,
     /// Set while the daemon boots, before it is running.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub starting: Option<crate::commands::startup::Startup>,
@@ -47,30 +52,47 @@ pub struct Versions {
     pub kernel: Option<String>,
 }
 
-/// Probe the daemon's control socket. The daemon's control server reads first
-/// (PREPARE_RESTART protocol), so write PING (any unknown command elicits
-/// PONG), then drain the reply under a 2s timeout. Liveness is defined by
-/// connect success.
-async fn daemon_running(speck_home: &Path) -> bool {
-    let sock_path = speck_home.join("run/control.sock");
-    match timeout(Duration::from_secs(2), UnixStream::connect(&sock_path)).await {
-        Ok(Ok(mut stream)) => {
-            let _ = stream.write_all(b"PING\n").await;
-            let mut buf = [0u8; 8];
-            let _ = timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
-            true
-        }
-        _ => false,
-    }
+/// A control socket is live only when its PING request receives PONG.
+async fn daemon_running_at(sock_path: &Path, budget: Duration) -> bool {
+    timeout(budget, async {
+        let mut stream = UnixStream::connect(sock_path).await.ok()?;
+        stream.write_all(b"PING\n").await.ok()?;
+        let mut reply = [0; 5];
+        stream.read_exact(&mut reply).await.ok()?;
+        Some(reply == *b"PONG\n")
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
 }
 
 pub async fn gather(profile: &Profile) -> Info {
+    gather_with_deadline(
+        profile,
+        true,
+        tokio::time::Instant::now() + Duration::from_secs(4),
+    )
+    .await
+}
+
+async fn gather_with_deadline(
+    profile: &Profile,
+    docker_metadata: bool,
+    deadline: tokio::time::Instant,
+) -> Info {
     let speck_home = profile.home.as_path();
     let assets = profile.assets.as_path();
     let sock = speck_home.join("speck.sock");
+    let control_ready = daemon_running_at(
+        &speck_home.join("run/control.sock"),
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await;
     let mut info = Info {
         profile: profile.name.clone(),
-        running: daemon_running(speck_home).await,
+        running: control_ready,
+        control_ready,
         arch: "aarch64",
         runtime: "docker",
         socket: format!("unix://{}", sock.display()),
@@ -102,6 +124,8 @@ pub async fn gather(profile: &Profile) -> Info {
         use std::os::unix::fs::MetadataExt as _;
         info.disk_used_bytes = Some(meta.blocks() * 512);
     }
+    let client = DockerClient::new(&sock);
+    info.docker_ready = timeout_at(deadline, client.ping()).await.unwrap_or(false);
     if !info.running {
         info.starting = crate::commands::startup::read(speck_home);
         return info;
@@ -118,12 +142,13 @@ pub async fn gather(profile: &Profile) -> Info {
     }
     info.docker_context = crate::docker_context::current();
 
-    let client = DockerClient::new(&sock);
-    let docker_timeout = Duration::from_secs(3);
-    if let Ok(Ok(v)) = timeout(docker_timeout, client.get("/version")).await {
+    if !info.docker_ready || !docker_metadata {
+        return info;
+    }
+    if let Ok(Ok(v)) = timeout_at(deadline, client.get("/version")).await {
         info.docker_version = v.get("Version").and_then(|x| x.as_str()).map(str::to_owned);
     }
-    if let Ok(Ok(v)) = timeout(docker_timeout, client.get("/info")).await {
+    if docker_metadata && let Ok(Ok(v)) = timeout_at(deadline, client.get("/info")).await {
         let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
         info.containers = n("Containers");
         info.containers_running = n("ContainersRunning");
@@ -188,7 +213,12 @@ pub fn render_status(info: &Info, extended: bool) -> String {
         out.push_str(&format!("{name} is {}\n", theme::format_status("stopped")));
         return out;
     }
-    let mut head = format!("{name} is {}", theme::format_status("running"));
+    let daemon_state = if info.docker_ready {
+        "ready"
+    } else {
+        "degraded"
+    };
+    let mut head = format!("{name} is {}", theme::format_status(daemon_state));
     match (info.pid, info.uptime_secs) {
         (Some(pid), Some(up)) => {
             head.push_str(&format!(" (PID {pid}, up {})", format_duration(up)))
@@ -198,6 +228,22 @@ pub fn render_status(info: &Info, extended: bool) -> String {
     }
     out.push_str(&head);
     out.push('\n');
+    out.push_str(&format!(
+        "  Control:     {}\n",
+        if info.control_ready {
+            "PONG"
+        } else {
+            "not responding"
+        }
+    ));
+    out.push_str(&format!(
+        "  Docker API:  {}\n",
+        if info.docker_ready {
+            "ready"
+        } else {
+            "not ready"
+        }
+    ));
     let unknown = || "unknown".to_owned();
     let mut line = |k: &str, v: String| out.push_str(&format!("  {k:<11} {v}\n"));
     line("arch:", info.arch.to_owned());
@@ -277,13 +323,11 @@ struct ListEntry<'a> {
 }
 
 pub async fn run_list(format: Output) -> anyhow::Result<()> {
-    let mut infos = Vec::new();
-    for profile in listed_profiles() {
-        infos.push(gather(&profile).await);
-    }
+    let profiles = listed_profiles();
+    let infos = gather_profiles(&profiles, Duration::from_secs(3), !format.is_plain()).await;
     let current = profile::current().name;
     if format.is_plain() {
-        print!("{}", render_list(&infos, &current));
+        print!("{}", render_list(&infos, &current, theme::stdout_color()));
     } else {
         let entries: Vec<ListEntry> = infos
             .iter()
@@ -297,8 +341,28 @@ pub async fn run_list(format: Output) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn gather_profiles(
+    profiles: &[Profile],
+    budget: Duration,
+    docker_metadata: bool,
+) -> Vec<Info> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut gathered = futures::stream::iter(profiles.iter().enumerate())
+        .map(|(index, profile)| async move {
+            (
+                index,
+                gather_with_deadline(profile, docker_metadata, deadline).await,
+            )
+        })
+        .buffer_unordered(4)
+        .collect::<Vec<_>>()
+        .await;
+    gathered.sort_by_key(|(index, _)| *index);
+    gathered.into_iter().map(|(_, info)| info).collect()
+}
+
 /// With more than one profile, `current` is marked with `*`.
-pub fn render_list(infos: &[Info], current: &str) -> String {
+pub fn render_list(infos: &[Info], current: &str, color: bool) -> String {
     let gib = |mb: u64| format!("{}GiB", mb / 1024);
     let header = [
         "PROFILE", "STATUS", "ARCH", "CPUS", "MEMORY", "DISK", "RUNTIME",
@@ -319,8 +383,10 @@ pub fn render_list(infos: &[Info], current: &str) -> String {
                         name.to_owned()
                     }
                 },
-                if info.running {
-                    "Running"
+                if info.running && info.docker_ready {
+                    "Ready"
+                } else if info.running {
+                    "Degraded"
                 } else if info.starting.is_some() {
                     "Starting"
                 } else {
@@ -335,30 +401,7 @@ pub fn render_list(infos: &[Info], current: &str) -> String {
             ]
         })
         .collect();
-    let widths: Vec<usize> = (0..header.len())
-        .map(|i| {
-            rows.iter()
-                .map(|r| r[i].len())
-                .chain([header[i].len()])
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let fmt = |cells: Vec<&str>| {
-        let mut l = cells
-            .iter()
-            .zip(&widths)
-            .map(|(c, w)| format!("{c:<w$}"))
-            .collect::<Vec<_>>()
-            .join("    ");
-        l.truncate(l.trim_end().len());
-        l + "\n"
-    };
-    let mut out = fmt(header.to_vec());
-    for row in &rows {
-        out += &fmt(row.iter().map(String::as_str).collect());
-    }
-    out
+    output::table(&header, &rows, 1, "    ", color)
 }
 
 /// `spk version`: Speck, runtime and guest versions.
@@ -386,7 +429,11 @@ pub async fn run_version(format: Output) -> anyhow::Result<()> {
             },
         );
     }
-    println!("spk version {}", info.versions.spk);
+    println!(
+        "{} {}",
+        theme::format_header("spk version"),
+        info.versions.spk
+    );
     match &info.docker_version {
         Some(v) => println!("runtime: docker {v}"),
         None => println!("runtime: docker (Speck not running)"),
@@ -421,10 +468,150 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn control_socket_requires_pong_for_liveness() {
+        use tokio::net::UnixListener;
+
+        let dir = Path::new("/private/tmp").join(format!("spk-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 5];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"PING\n");
+            stream.write_all(b"PONG\n").await.unwrap();
+        });
+        assert!(daemon_running_at(&path, Duration::from_secs(1)).await);
+        server.await.unwrap();
+
+        let silent_path = dir.join("silent.sock");
+        let listener = UnixListener::bind(&silent_path).unwrap();
+        let silent = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+        assert!(!daemon_running_at(&silent_path, Duration::from_millis(30)).await);
+        silent.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn docker_readiness_uses_ping_and_non_200_is_not_ready() {
+        use tokio::net::UnixListener;
+
+        let dir = Path::new("/private/tmp").join(format!("spk-docker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("docker.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            for status in ["200 OK", "503 Unavailable"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 256];
+                let n = stream.read(&mut request).await.unwrap();
+                assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /_ping "));
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = DockerClient::new(&path);
+        assert!(client.ping().await);
+        assert!(!client.ping().await);
+        server.await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn list_keeps_five_healthy_profiles_ready_when_one_stalls() {
+        use tokio::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = Path::new("/private/tmp").join(format!("spk-list-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut profiles = Vec::new();
+        let mut servers = Vec::new();
+        for i in 0..5 {
+            let home = dir.join(format!("p{i}"));
+            std::fs::create_dir_all(home.join("run")).unwrap();
+            let control = UnixListener::bind(home.join("run/control.sock")).unwrap();
+            let docker = UnixListener::bind(home.join("speck.sock")).unwrap();
+            servers.push(tokio::spawn(async move {
+                let (mut stream, _) = control.accept().await.unwrap();
+                let mut ping = [0; 5];
+                stream.read_exact(&mut ping).await.unwrap();
+                stream.write_all(b"PONG\n").await.unwrap();
+                let (mut stream, _) = docker.accept().await.unwrap();
+                let mut request = [0; 256];
+                let n = stream.read(&mut request).await.unwrap();
+                assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /_ping "));
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
+                    .await
+                    .unwrap();
+            }));
+            profiles.push(Profile {
+                name: format!("p{i}"),
+                home: home.clone(),
+                assets: home,
+                raw_home: false,
+            });
+        }
+        let stalled_home = dir.join("stalled");
+        std::fs::create_dir_all(stalled_home.join("run")).unwrap();
+        let stalled_control = UnixListener::bind(stalled_home.join("run/control.sock")).unwrap();
+        servers.push(tokio::spawn(async move {
+            let (_stream, _) = stalled_control.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }));
+        profiles.push(Profile {
+            name: "stalled".into(),
+            home: stalled_home.clone(),
+            assets: stalled_home,
+            raw_home: false,
+        });
+
+        let started = tokio::time::Instant::now();
+        let infos = gather_profiles(&profiles, Duration::from_millis(500), false).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            infos.iter().map(|i| i.profile.as_str()).collect::<Vec<_>>(),
+            ["p0", "p1", "p2", "p3", "p4", "stalled"]
+        );
+        assert!(infos[..5].iter().all(|i| i.running && i.docker_ready));
+        assert!(!infos[5].running);
+        for server in servers {
+            server.abort();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn status_keeps_liveness_separate_from_docker_readiness() {
+        let mut info = running_info();
+        info.docker_ready = false;
+        info.docker_version = None;
+        let out = render_status(&info, false);
+        assert!(info.running);
+        assert!(out.contains("degraded"));
+        assert!(out.contains("Docker API:  not ready"));
+    }
+
     fn running_info() -> Info {
         Info {
             profile: "default".into(),
             running: true,
+            control_ready: true,
+            docker_ready: true,
             starting: None,
             pid: Some(42),
             uptime_secs: Some(3 * 3600 + 7 * 60),
@@ -492,7 +679,7 @@ mod tests {
         assert!(out.contains("starting") && out.contains("PID 7"));
         assert!(out.contains("✓ VM assets") && out.contains("✓ VM boot"));
         assert!(out.contains("… guest init") && out.contains("· Docker API"));
-        assert!(render_list(&[info], "default").contains("Starting"));
+        assert!(render_list(&[info], "default", false).contains("Starting"));
     }
 
     #[test]
@@ -504,11 +691,11 @@ mod tests {
 
     #[test]
     fn list_has_colima_columns() {
-        let out = render_list(&[running_info()], "default");
+        let out = render_list(&[running_info()], "default", false);
         let lines: Vec<&str> = out.lines().collect();
         assert!(lines[0].starts_with("PROFILE"));
         assert!(lines[0].contains("RUNTIME"));
-        assert!(lines[1].contains("Running"));
+        assert!(lines[1].contains("Ready"));
         assert!(lines[1].contains("4GiB"));
         assert!(lines[1].contains("20GiB"));
     }
@@ -521,15 +708,15 @@ mod tests {
             runtime: "docker",
             ..Info::default()
         };
-        let out = render_list(&[running_info(), work], "work-long-name");
+        let out = render_list(&[running_info(), work], "work-long-name", false);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 3);
         let words = |l: &str| l.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
-        assert_eq!(words(lines[1]), "default Running");
+        assert_eq!(words(lines[1]), "default Ready");
         assert_eq!(words(lines[2]), "work-long-name *");
         // Columns line up across rows.
-        assert_eq!(lines[1].find("Running"), lines[2].find("Stopped"));
-        assert!(!render_list(&[running_info()], "default").contains('*'));
+        assert_eq!(lines[1].find("Ready"), lines[2].find("Stopped"));
+        assert!(!render_list(&[running_info()], "default", false).contains('*'));
     }
 
     #[test]
@@ -566,6 +753,8 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&running_info()).unwrap()).unwrap();
         assert_eq!(v["running"], true);
+        assert_eq!(v["control_ready"], true);
+        assert_eq!(v["docker_ready"], true);
         assert_eq!(v["versions"]["initrd"], "1.4.0");
     }
 
@@ -591,8 +780,6 @@ mod tests {
 
     const STATUS_SOURCE: &str = include_str!("status.rs");
 
-    /// Slice production code only — everything before `#[cfg(test)]` — so tests do not
-    /// trivially pass because assertion strings themselves contain the searched tokens.
     fn production_code() -> &'static str {
         let end = STATUS_SOURCE
             .find("#[cfg(test)]")
@@ -605,25 +792,6 @@ mod tests {
         assert!(
             production_code().contains("run/speck.pid"),
             "status must read PID from speck_home/run/speck.pid (consistent with up.rs write location)"
-        );
-    }
-
-    #[test]
-    fn status_probe_writes_ping_before_read() {
-        let src = production_code();
-        let ping_pos = src
-            .find("write_all(b\"PING")
-            .expect("run_status probe must write PING before reading (daemon reads first)");
-        let read_pos = src
-            .find("stream.read")
-            .expect("run_status probe must read the PONG reply");
-        assert!(
-            ping_pos < read_pos,
-            "PING write must precede the read — the daemon's control server reads first"
-        );
-        assert!(
-            src.contains("timeout(Duration::from_secs(2), stream.read"),
-            "run_status probe read must be bounded by a 2-second timeout"
         );
     }
 }

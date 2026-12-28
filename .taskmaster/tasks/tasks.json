@@ -1183,15 +1183,237 @@
         "priority": "medium",
         "subtasks": [],
         "updatedAt": "2026-10-18T18:29:58.650Z"
+      },
+      {
+        "id": 13,
+        "title": "Ship speck alongside spk",
+        "description": "Expose both command names from the same signed executable in Homebrew, tar and pkg. Verify version, help and completions for both names.",
+        "details": "Preserve spk, share profiles and daemon, test package layout and shell completion.",
+        "testStrategy": "",
+        "status": "done",
+        "dependencies": [],
+        "priority": "medium",
+        "subtasks": [],
+        "updatedAt": "2026-12-22T18:21:43.792Z"
       }
     ],
     "metadata": {
       "version": "1.0.0",
-      "lastModified": "2026-10-19T13:20:53.993Z",
-      "taskCount": 12,
-      "completedCount": 12,
+      "lastModified": "2026-12-22T18:21:43.792Z",
+      "taskCount": 13,
+      "completedCount": 13,
       "tags": [
         "v1_5-cli-parity"
+      ],
+      "created": "2026-12-22T18:30:03.183Z",
+      "description": "Tasks for v1_5-cli-parity context",
+      "updated": "2026-12-22T18:30:03.183Z"
+    }
+  },
+  "v1_6-reliability-ux": {
+    "tasks": [
+      {
+        "id": "1",
+        "title": "[COLOR] Implement restrained terminal color palette",
+        "description": "Replace hardcoded neon RGB with restrained accents using anstream, ensuring quiet output for non-TTY and script-friendly streams.",
+        "details": "Reuse theme.rs and output.rs. Define cyan for headings, green for success, amber for warnings, red for failures. Compute column widths before styling. Disable colors for NO_COLOR, TERM=dumb, and non-TTY streams. Ensure JSON/YAML exports remain uncolored. Test with pseudo-terminals and pipes.",
+        "testStrategy": "Run CLI under pseudo-terminal and pipe to file. Assert no ANSI escape sequences in JSON/YAML/exports. Compare stripped plain output and column positions against expected values.",
+        "priority": "high",
+        "dependencies": [],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T11:07:20.838Z"
+      },
+      {
+        "id": "2",
+        "title": "[CONTEXT] Respect Docker build exclusions and stream context",
+        "description": "Filter files before opening based on .dockerignore patterns, stream tar with bounded buffering, and verify excluded paths never enter the tar.",
+        "details": "Modify commands/build.rs to match Docker behavior for directory patterns, negation, and symlinks. Never follow links outside context. Stream tar through docker_client.rs with bounded buffering. Measure peak CLI memory (10 MiB and 1 GiB contexts). Cancel build and verify cleanup.",
+        "testStrategy": "Compare captured paths with docker build fixtures. Prove excluded dummy secrets never enter the tar. Measure memory usage and verify cleanup on cancellation.",
+        "priority": "high",
+        "dependencies": [],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T15:59:56.184Z"
+      },
+      {
+        "id": "3",
+        "title": "[BUILD] Report build failures and preserve progress",
+        "description": "Handle HTTP errors and streamed Docker JSON records, failing on truncation or disconnect, and show cause on stderr.",
+        "details": "In commands/build.rs and docker_client.rs, handle HTTP 500 and stream errors. Fail on error, truncation, or disconnect. Print cause on stderr. Print success only after completion. Support -t alias for --tag. Ensure backward compatibility with existing exit codes.",
+        "testStrategy": "Test HTTP 500, truncated records, large progress streams, cancellation, and successful tagged builds. Verify stderr output and exit codes match expectations.",
+        "priority": "high",
+        "dependencies": [
+          "2"
+        ],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T15:59:50.601Z"
+      },
+      {
+        "id": "4",
+        "title": "[RUN] Preserve run and exec streams and exit codes",
+        "description": "Handle pull records, empty successful responses, and attach before output is lost, keeping stdout/stderr separate and forwarding stdin.",
+        "details": "Review commands/run.rs, exec.rs, and docker_client.rs. Handle pull records and empty responses. Attach before output is lost. Keep stdout/stderr separate for framed streams. Forward stdin and propagate actual exit code. Verify exit 42, distinct markers, immediate exit, failed pull, detach, and Ctrl-C.",
+        "testStrategy": "Compare speck and spk against Docker CLI on isolated profile. Verify exit codes, output markers, and stream integrity. Test Ctrl-C and large streams.",
+        "priority": "high",
+        "dependencies": [],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T16:04:50.822Z"
+      },
+      {
+        "id": "5",
+        "title": "[READY] Separate daemon liveness from Docker readiness",
+        "description": "Report control reply and Docker /_ping separately, distinguishing starting, stopped, degraded, and ready states with bounded concurrency.",
+        "details": "Modify commands/status.rs to report control reply and Docker /_ping separately. Reuse start --wait semantics. Distinguish states: starting, stopped, degraded, ready. Keep structured fields backward compatible. Avoid unnecessary /info and /version calls. Use bounded concurrency across profiles with shared timeout budget.",
+        "testStrategy": "Test silent control sockets, missing Docker, startup, restart, and five healthy profiles alongside one stalled profile. Verify state transitions and exit codes.",
+        "priority": "high",
+        "dependencies": [
+          "1"
+        ],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T15:59:50.603Z"
+      },
+      {
+        "id": "6",
+        "title": "[LOGS] Make dashboard logs follow the selection",
+        "description": "Select by stable container ID, follow the selected stream, decode raw TTY and multiplexed logs, and bound retained history.",
+        "details": "In commands/dashboard.rs, select by stable container ID. Follow the selected stream instead of fetching the first row. Decode raw TTY and multiplexed logs. Bound retained history. Cancel old streams and reject stale updates on selection changes. Use a single input reader. Restore raw mode and alternate screen on exit/error/panic.",
+        "testStrategy": "Test two containers, reordered rows, empty lists, lost socket, and rapid selection. Verify thread and descriptor counts do not grow. Ensure q exits after 30 idle minutes.",
+        "priority": "high",
+        "dependencies": [],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T22:15:28.256Z"
+      },
+      {
+        "id": "7",
+        "title": "[TUI] Give Speck a restrained terminal identity",
+        "description": "Use small dot motif with text labels and ASCII equivalents, showing profile, API readiness, ports, selected logs, and keyboard hints.",
+        "details": "Implement TUI using ratatui. Use small dot motif with text labels and ASCII equivalents. Show profile, API readiness, ports, selected logs, and keyboard hints. Distinguish empty list from API failure. Show last refresh time for stale data. Keep humor optional and limited to successful interactive output. Render only on meaningful changes.",
+        "testStrategy": "Test ratatui snapshots at 80x24 and smaller widths. Test resize, NO_COLOR, and keyboard navigation. Verify rendering matches expected states.",
+        "priority": "medium",
+        "dependencies": [
+          "1",
+          "5",
+          "6"
+        ],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T15:59:50.604Z"
+      },
+      {
+        "id": "8",
+        "title": "[VPN] Diagnose one destination across Mac, VM and container",
+        "description": "Extend commands/doctor.rs to add explicit diagnostic for a user-selected destination, showing separate DNS, TCP, and TLS outcomes.",
+        "details": "Extend commands/doctor.rs to add explicit diagnostic for a user-selected destination. Preserve doctor dns host lookup. Show separate DNS, TCP, and TLS outcomes and durations for host, guest, and optional existing container. Reuse guest_exec safely. Validate input, avoid shell interpolation, bound timeouts, and label skipped checks. Never pull image, change routes, restart VM, or send hostnames to telemetry.",
+        "testStrategy": "Test split DNS, lost connectivity, missing tools, and certificate failure. Follow docs/manual-testing.md for WARP, Wi-Fi, and wake. Verify outcomes and durations match expectations.",
+        "priority": "high",
+        "dependencies": [
+          "1",
+          "5"
+        ],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T23:11:28.453Z"
+      },
+      {
+        "id": "9",
+        "title": "[BASELINE] Measure startup, CPU, memory and latency",
+        "description": "Reuse scripts/bench and docs/benchmarking.md to record hardware, versions, profile, cache state, and raw samples for startup, CPU, memory, and latency.",
+        "details": "Reuse scripts/bench and docs/benchmarking.md. Record hardware, versions, profile, cache state, and raw samples. Time assets, VM boot, guest init, network, and Docker readiness independently using startup.rs and up.rs. Separate first download from 30 cached starts. Record median and p95, idle CPU, wakeups, host footprint, guest use, and p99 jitter. Measure 90 seconds after 2 GiB allocation exits. Include signed size, run, exec, and 10,000-file bind copy.",
+        "testStrategy": "Run benchmarks and compare results against BENCHMARKS.md. Verify recorded metrics match expected values. Ensure reproducible improvements without regressions.",
+        "priority": "medium",
+        "dependencies": [],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T11:07:20.841Z"
+      },
+      {
+        "id": "10",
+        "title": "[IDLE] Reduce wakeups without delaying traffic",
+        "description": "Compare zero, one, and 100 quiet connections in speck-net/src/lib.rs, investigating 5 ms busy and 100 ms idle timers, targeting under 0.5 percent of one idle core.",
+        "details": "Compare zero, one, and 100 quiet connections in speck-net/src/lib.rs. Investigate 5 ms busy and 100 ms idle timers. Measure readiness-driven wakeups with smoltcp deadlines. Retain current implementation unless measurements support a change. Target under 0.5 percent of one idle core. Verify p99 latency, TLS handshakes, UDP, port publishing, and egress.",
+        "testStrategy": "Run connection tests and measure wakeups. Verify p99 latency, TLS handshakes, UDP, port publishing, and egress. Ensure wakeups are reduced without delaying traffic.",
+        "priority": "medium",
+        "dependencies": [
+          "9"
+        ],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T15:59:50.605Z"
+      },
+      {
+        "id": "11",
+        "title": "[PRESSURE] Measure slow consumers and prevent resource growth",
+        "description": "Measure queued bytes, threads, descriptors, and host memory in speck-vz/src/guest.rs and speck-net/src/reorigin.rs, exercising 1, 10, and 100 slow streams.",
+        "details": "Measure queued bytes, threads, descriptors, and host memory in speck-vz/src/guest.rs and speck-net/src/reorigin.rs. Exercise 1, 10, and 100 slow streams. Check cancellation, EOF, half-close, upgrades, byte integrity, and recovery after disconnect. Keep bridge_drains_vsock_with_stalled_downstream green. Do not introduce a blocking bounded send on the vsock reader. Document the measured tradeoff before changing buffering. Avoid balloon changes based only on guest memory counters.",
+        "testStrategy": "Run pressure tests with 1, 10, and 100 slow streams. Verify cancellation, EOF, half-close, upgrades, byte integrity, and recovery. Ensure resource usage remains within limits.",
+        "priority": "high",
+        "dependencies": [
+          "9"
+        ],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T16:04:50.824Z"
+      },
+      {
+        "id": "12",
+        "title": "[SPEED] Improve measured start, Docker loop and file sharing",
+        "description": "Use stage timings to select dominant delay, compare VirtioFS and guest volumes for node_modules or target with warm and cold caches, and measure per-request connections.",
+        "details": "Use stage timings to select dominant delay. Compare VirtioFS and guest volumes for node_modules or target with warm and cold caches. Measure per-request connections in speck-dockerd/src/proxy.rs before considering reuse. Verify upgrades and restart behavior. Proposed median targets: cached readiness under 2 s, run under 130 ms, exec under 30 ms, file copy under 4 s. Report changes independently. Keep only reproducible improvements without p95 or correctness regressions.",
+        "testStrategy": "Run speed tests and compare results against baseline. Verify median targets are met. Ensure reproducible improvements without regressions.",
+        "priority": "medium",
+        "dependencies": [
+          "9"
+        ],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-23T22:15:28.259Z"
+      },
+      {
+        "id": "13",
+        "title": "[CI] Exercise the host CLI on Apple Silicon",
+        "description": "Add a macOS arm64 job for workspace formatting, clippy, tests, and CLI process fixtures, exercising both command names, README examples, plain output, and machine documents.",
+        "details": "Keep the Linux guest job. Add a macOS arm64 job for workspace formatting, clippy, tests, and CLI process fixtures. Exercise both command names, README examples, plain output, and machine documents. Separate live VM tests from unprivileged CI. Verify failures reach CI and record any runner limitations. Do not require distribution credentials.",
+        "testStrategy": "Run CI jobs on macOS arm64. Verify workspace formatting, clippy, tests, and CLI process fixtures pass. Ensure both command names, README examples, plain output, and machine documents are exercised. Verify failures reach CI.",
+        "priority": "high",
+        "dependencies": [],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-24T08:38:43.578Z"
+      },
+      {
+        "id": "14",
+        "title": "[VERIFY] Validate the full milestone on an isolated profile",
+        "description": "Run scripts/cli-smoke.sh, scripts/conformance-smoke.sh, and scripts/egress-smoke.sh against a signed local build, verifying profiles, Docker context, and benchmarks.",
+        "details": "Run scripts/cli-smoke.sh, scripts/conformance-smoke.sh, and scripts/egress-smoke.sh against a signed local build. Verify profiles and Docker context remain intact. Repeat benchmarks and report deltas, skipped tests, and open risks. Update README examples. Cross-reference existing v1_4-daily-driver tasks 8, 12, 15, and 20 for manual corporate checks. Record WARP transitions, sleep/wake, and five working days without manual DNS repair. Leave unverified checks open.",
+        "testStrategy": "Run smoke tests, conformance tests, and egress tests. Verify profiles, Docker context, and benchmarks. Ensure all tests pass and no regressions are introduced. Record WARP transitions, sleep/wake, and five working days without manual DNS repair.",
+        "priority": "high",
+        "dependencies": [
+          "3",
+          "4",
+          "7",
+          "8",
+          "10",
+          "11",
+          "12",
+          "13"
+        ],
+        "status": "done",
+        "subtasks": [],
+        "updatedAt": "2026-12-28T09:27:56.136Z"
+      }
+    ],
+    "metadata": {
+      "version": "1.0.0",
+      "lastModified": "2026-12-28T09:27:56.136Z",
+      "taskCount": 14,
+      "completedCount": 14,
+      "tags": [
+        "v1_6-reliability-ux"
       ]
     }
   }
