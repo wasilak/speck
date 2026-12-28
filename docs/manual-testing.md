@@ -63,7 +63,11 @@ an explicit proxy/PAC (TLS-04) is required.
    spk doctor
    spk doctor dns github.com
    spk doctor dns <internal hostname>
+   spk doctor network <internal hostname> --container <existing container>
    ```
+
+   Repeat the network trace before and after WARP connects and after Wi-Fi or
+   sleep/wake transitions. Record which DNS, TCP or TLS check fails and its time.
 
 3. Container egress, with WARP on:
 

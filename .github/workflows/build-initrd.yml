@@ -21,11 +21,17 @@ jobs:
 
       - name: Compute release metadata
         id: meta
+        env:
+          VERSION_INPUT: ${{ inputs.version || github.ref_name }}
         shell: bash
         run: |
-          VERSION="${{ github.event.inputs.version || github.ref_name }}"
+          VERSION="$VERSION_INPUT"
           VERSION="${VERSION#initrd-v}"
           VERSION="${VERSION#v}"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid initrd version: $VERSION" >&2
+            exit 1
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "release_tag=initrd-${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -46,8 +52,11 @@ jobs:
       - name: Verify binary is static
         run: |
           file target/aarch64-unknown-linux-musl/release/vminitd
-          ldd target/aarch64-unknown-linux-musl/release/vminitd 2>&1 | grep -q "not a dynamic executable" \
-            || { echo "FAIL: vminitd is not statically linked"; exit 1; }
+          LDD_OUTPUT=$(ldd target/aarch64-unknown-linux-musl/release/vminitd 2>&1 || true)
+          if [[ "$LDD_OUTPUT" != *"not a dynamic executable"* ]]; then
+            echo "FAIL: vminitd is not statically linked" >&2
+            exit 1
+          fi
 
       - name: Package initrd (Alpine base + disk tools + vminitd as /init)
         run: |
@@ -62,6 +71,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.release_tag }}
+          target_commitish: ${{ github.sha }}
+          make_latest: 'false'
+          fail_on_unmatched_files: true
           files: |
             speck-initrd-*.cpio.gz
             speck-initrd-*.cpio.gz.sha256

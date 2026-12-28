@@ -113,12 +113,23 @@ check "icmp ping gateway"         in_c "ping -c1 -W2 172.16.0.1"
 # Services on the Mac (Docker Desktop/Colima parity): host.docker.internal
 # and --add-host x:host-gateway reach the Mac's loopback.
 HOST_PORT=$((20000 + RANDOM % 10000))
-python3 -m http.server "$HOST_PORT" --bind 127.0.0.1 --directory /tmp >/dev/null 2>&1 &
+HOST_DIR=$(mktemp -d)
+printf 'speck host egress fixture\n' > "$HOST_DIR/index.html"
+python3 -m http.server "$HOST_PORT" --bind 127.0.0.1 --directory "$HOST_DIR" >"$HOST_DIR/server.log" 2>&1 &
 HTTP_PID=$!
-sleep 1
+for _ in {1..20}; do
+    if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:$HOST_PORT/" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5
+done
+check "host HTTP fixture ready"   curl --noproxy '*' -fsS --max-time 2 "http://127.0.0.1:$HOST_PORT/"
 check "host.docker.internal"      in_c "wget -q -T5 -O /dev/null http://host.docker.internal:$HOST_PORT/"
 check "host-gateway"              docker run --rm --add-host mac:host-gateway alpine wget -q -T5 -O /dev/null "http://mac:$HOST_PORT/"
 kill "$HTTP_PID" 2>/dev/null
+wait "$HTTP_PID" 2>/dev/null
+rm -f "$HOST_DIR/index.html" "$HOST_DIR/server.log"
+rmdir "$HOST_DIR"
 
 docker rm -f "$C" >/dev/null 2>&1
 

@@ -27,6 +27,31 @@ The script runs one runtime at a time: it starts the runtime, runs the suites, a
 Results go to `~/.cache/speck-bench/<timestamp>/`: `results.ndjson`, `report.md` and the gate logs.
 The best value in each row of `report.md` is in bold.
 
+## Focused Speck baseline
+
+Run the focused Speck benchmark with a signed release binary and a fresh raw
+home under `/private/tmp`. It uses the same 4 CPU, 4 GiB VM as the comparison
+suite and a 20 GiB data disk. It records the initial asset download separately
+from 30 cached starts. It also measures wakeups, guest memory, host footprint,
+idle scheduling jitter, container run, exec and the 10,000-file bind copy.
+
+```bash
+python3 scripts/bench/baseline.py target/aarch64-apple-darwin/release/spk \
+  /private/tmp/speck-baseline-vm /private/tmp/speck-baseline-results
+```
+
+Use new paths for a cold run. Use `--cached-only` to repeat the measurements
+with the assets and disk from an earlier isolated run. Add `--resources-only`
+for idle and allocation measurements or `--startup-only` for startup timing.
+The raw home uses no launchd agent or Docker context. The results directory
+contains individual startup logs and raw measurements.
+
+Startup durations come from the daemon's `startup timing:` log events. The
+total readiness time runs from process launch through the first successful
+Docker API ping. Older binaries expose progress markers only, which polling
+can miss when several stages complete together. Those samples have incomplete
+stage detail.
+
 | Metric | What it measures |
 |---|---|
 | `start` | Seconds from stopped until the Docker API answers (median of 3). |

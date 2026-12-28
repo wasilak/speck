@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="pl">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Speck · Przegląd produktu</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f5ef;color:#182722;font:17px/1.55 system-ui,sans-serif}
+main{width:min(920px,91%);margin:38px auto 80px}
+header,nav{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+header{border-bottom:1px solid #bfc9be;padding-bottom:14px}
+strong,h1,h2,h3{letter-spacing:-.03em}
+header strong{font-size:26px;letter-spacing:-.06em}
+header strong:before{content:"";display:inline-block;width:14px;height:14px;border-radius:50%;background:#16715c;margin-right:8px}
+small,footer,aside{color:#485d53;font-size:14px}
+h1{font-size:clamp(38px,6.6vw,68px);line-height:1.04;letter-spacing:-.06em;margin:48px 0 16px}
+h2{font-size:30px;line-height:1.18;margin:48px 0 18px;padding-top:24px;border-top:1px solid #bfc9be}
+h3{margin:1.6em 0 .25em;font-size:21px}
+p{margin:.5em 0 1em;max-width:79ch}
+.intro{font-size:21px;max-width:66ch}
+nav{justify-content:flex-start;gap:5px;margin:29px 0 10px}
+button{color:inherit;background:transparent;border:1px solid #aeb9af;border-radius:24px;cursor:pointer;font:600 14px system-ui;padding:9px 16px}
+button[aria-pressed=true]{color:white;background:#185f50;border-color:#185f50}
+button:focus-visible{outline:3px solid #b75b02;outline-offset:2px}
+pre,code{font: .9em/1.6 ui-monospace,Menlo,monospace}
+code{overflow-wrap:anywhere;color:#155947}
+pre{margin:0;padding:clamp(16px,4vw,36px);background:#10211f;color:#eef8ef;border-radius:13px;font-size:clamp(12px,1.8vw,16px);min-height:290px;overflow:auto}
+pre b{color:#81ecc9}pre i{color:#aac0bb;font-style:normal}pre em{color:#ffcb83;font-style:normal}
+aside{margin-top:10px}
+table{width:100%;border-collapse:collapse;font-size:15px;text-align:left;font-variant-numeric:tabular-nums}
+td,th{padding:10px 6px;border-bottom:1px solid #c9cfc5;vertical-align:top}
+th{color:#38544b}td:nth-child(2){font-weight:600}
+a{color:#155947;text-underline-offset:3px}
+footer{border-top:1px solid #bfc9be;margin-top:45px;padding-top:18px}
+@media(max-width:600px){table{font-size:13px}td{padding:8px 3px}body{font-size:16px}}
+@media print{section[hidden]{display:block}nav{display:none}pre{break-inside:avoid;print-color-adjust:exact}h2,h3{break-after:avoid}}
+</style>
+<main>
+<header><strong>speck</strong><small>Przegląd produktu &nbsp; / &nbsp; 1.5.4 · 3353fb3 &nbsp; / &nbsp; 22.12.2026</small></header>
+<h1>Mała kropka.<br>Wiadomo, co działa.</h1>
+<p class="intro">Po włączeniu VPN chcę w kilka sekund ustalić, czy kontener dotrze do firmowego rejestru. Speck może pokazać, gdzie urywa się połączenie, zanim zacznę restartować maszyny.</p>
+<nav aria-label="Scenariusz makiety">
+<button aria-pressed="true">Start</button><button>Zmiana VPN</button><button>Dashboard</button><button>Awaria</button><button>Stop</button>
+</nav>
+<div aria-live="polite">
+<section><pre><i>$</i> speck start --wait
+
+<b>● speck</b>   default                             <b>ready</b>
+
+  VM        Apple Silicon · 4 CPUs · 4 GiB
+  Docker    API ready · context speck
+  Network   macOS routes · DNS via host
+
+  <i>Ready in 2.3 s. Try</i> docker ps</pre></section>
+<section hidden><pre><i>$</i> speck doctor dns registry.corp.example
+
+<em>◐ speck   DNS differs after a network change</em>
+
+  Mac       10.1.2.3     14 ms
+  Guest     <em>timeout</em>       2 s
+  Container skipped      no running container selected
+
+  <i>Check the guest DNS forwarder with</i> speck logs</pre></section>
+<section hidden><pre><b>● speck</b>   dev    Docker ready     <i>3 running · 1 stopped</i>
+
+  NAME          STATE      PORT                 CPU
+<b>› api           running    127.0.0.1:8080       0.4%</b>
+  postgres      running    127.0.0.1:5432       0.2%
+  cache         running    —                    0.1%
+  seed          exited 0   —                      —
+
+  <b>api</b>  <i>14:42:08</i>   GET /health   200   4 ms
+  <i>↑↓ select    l logs    / filter    q quit</i></pre></section>
+<section hidden><pre><i>$</i> spk status
+
+<em>◐ speck   default   Docker unavailable</em>
+
+  Daemon    connected · no PONG within 2 s
+  Docker    /_ping failed
+  Network   not checked
+
+  <i>Next step</i>   spk doctor</pre></section>
+<section hidden><pre><i>$</i> speck stop
+
+<b>○ speck</b>   default   stopped
+  Docker context restored to default.
+
+  <i>Back to a speck.</i></pre></section>
+</div>
+<aside>Interaktywna makieta. Dane są przykładowe. Przyciski nie uruchamiają poleceń.</aside>
+<p>Kropka z nazwy Speck zmienia kształt i zawsze ma podpis. Mięta wskazuje aktywny element. Bursztyn oznacza problem. Żart pojawia się tylko po udanym zatrzymaniu w terminalu. Błędy, logi, potoki i JSON pozostają rzeczowe. Bez koloru wystarczą tekst i znaki ASCII.</p>
+
+<h2>Najpierw wiarygodność wyniku</h2>
+<h3>01 &nbsp; Nie wysyłaj plików wykluczonych z buildu</h3>
+<p>W tymczasowym katalogu umieściłem <code>Dockerfile</code>, <code>.dockerignore</code> i fikcyjny plik <code>skip.me</code>. Wpisałem <code>skip.me</code> do wykluczeń. Lokalny odbiornik przechwycił wszystkie trzy pliki w żądaniu <code>POST /build</code>. Tak do kontekstu może trafić także lokalny plik z sekretami.</p>
+<p><code>commands/build.rs:16–32</code> pakuje zwykłe pliki do jednego bufora w RAM. Najpierw porównać zawartość kontekstu z <code>docker build</code>, także dla wyjątków <code>!</code> i podkatalogów. Potem wysyłać tar strumieniowo. Zmierzyć szczyt pamięci procesu dla 10 MiB i 1 GiB. Do czasu poprawki używać <code>docker build</code> w kontekście Specka.</p>
+<h3>02 &nbsp; Błąd buildu musi zatrzymać CI</h3>
+<p>Ten sam odbiornik zwrócił HTTP 500, potem HTTP 200 z polem <code>errorDetail</code> i komunikatem błędu. W obu próbach lokalny <code>spk build</code> zakończył się kodem 0. <code>docker_client.rs:160–168</code> pomija status HTTP. <code>build.rs</code> ignoruje treść odpowiedzi. Test regresji powinien wymagać niezerowego kodu i przyczyny na stderr. Dodać też udany strumień i zerwane połączenie.</p>
+<p>Osobno sprawdzić <code>spk run</code> i <code>spk exec</code>. W <code>run.rs:91–99</code> ginie wynik attach i status procesu. W <code>exec.rs:33–36</code> klient oczekuje JSON przy starcie sesji. Test akceptacyjny powinien zachować osobne stdout i stderr oraz kod 42. Smoke test systemowego Dockera nie sprawdza tych ścieżek CLI.</p>
+<h3>03 &nbsp; Odróżnij działający proces od gotowej usługi</h3>
+<p>Przy niemym <code>control.sock</code> i braku <code>speck.sock</code> zainstalowane 1.5.4 wypisało <code>Speck is running</code> oraz <code>docker (not responding)</code>. Zwróciło 0. To obecna definicja żywotności w <code>status.rs:54–65</code>. Skrypt wdrożeniowy potrzebuje osobnej informacji o gotowości.</p>
+<p>Zachować znaczenie <code>running</code> dla dotychczasowych klientów. Pokazać osobno odpowiedź PONG i wynik Docker <code>/_ping</code>. Wykorzystać istniejącą próbę z <code>start --wait</code>. Zwykła lista profili może pominąć szczegóły. Obecnie <code>run_list</code> czeka kolejno na profile, a <code>gather</code> na <code>/version</code> i <code>/info</code> po maksymalnie 3 s. Testować jeden niemy profil obok pięciu zdrowych.</p>
+<h3>04 &nbsp; Dashboard musi śledzić zaznaczony kontener</h3>
+<p><code>dashboard.rs:53–150</code> zamienia błąd API w pustą listę. Logi pobiera dla pierwszego ID tylko po jego zmianie. Klient próbuje odczytać je jako JSON. Przekazywać zaznaczone ID do jednego czytnika logów. Obsłużyć TTY i ramki stdout/stderr. Odrzucać spóźnione dane poprzedniego ID. Zachować ostatnią listę z czasem odczytu przy awarii.</p>
+<p>Hipoteza do testu w pseudoterminalu. Kolejne wywołania <code>spawn_blocking(event::read)</code> wewnątrz <code>select!</code> mogą pozostawić zablokowanych czytelników. Po 30 minutach bez klawiatury liczba wątków powinna być stabilna. Jedno <code>q</code> ma przywrócić terminal, także po utracie API.</p>
+
+<h2>Co wyróżni Specka na Macu</h2>
+<p><code>doctor dns</code> korzysta z resolvera hosta. <code>doctor</code> osobno sprawdza dostęp gościa do publicznego rejestru. Żadna z tych prób nie potwierdza dostępu kontenera do konkretnej domeny firmowej. Wykorzystać istniejące <code>guest_exec</code> i porównać ten sam cel na Macu i w VM. Opcjonalnie zbadać wskazany kontener. Walidować nazwę przed wykonaniem polecenia. Nie pobierać obrazu w tle.</p>
+<p>Pokazać osobne wyniki DNS, TCP i TLS. Różne adresy same w sobie nie oznaczają błędu. Po zmianie VPN ponowić próbę na żądanie. Nie wysyłać nazw do telemetrii. Testować WARP w obu kierunkach, zmianę Wi-Fi i wybudzenie. <a href="manual-testing.md">Plan ręczny</a> obejmuje pięć dni bez ręcznej naprawy DNS. W Task Master pozostają zadania 8, 12, 15 i 20 w <code>v1_4-daily-driver</code>.</p>
+
+<h2>Gdzie warto odzyskać czas i pamięć</h2>
+<p>Pomiar lokalny po podpisaniu wydania 1.5.4. Po jednej rozgrzewce wykonałem 30 uruchomień przez subprocess dla każdej kombinacji. Użyłem pustego SPECK_HOME. Wyniki obejmują start procesu.</p>
+<table><tr><th>Polecenie</th><th>Mediana</th><th>p95</th></tr>
+<tr><td>spk / speck --version</td><td>4,97 / 4,78 ms</td><td>5,48 / 5,12 ms</td></tr>
+<tr><td>spk / speck status · VM wyłączona</td><td>4,81 / 5,37 ms</td><td>5,52 / 6,15 ms</td></tr></table>
+<p>Poniżej są <a href="../BENCHMARKS.md">historyczne pomiary 1.5.2</a> po poprawce fsync na M3 Pro. Cele to propozycje. Przed zmianami powtórzyć pomiar na aktualnej wersji z identycznym profilem.</p>
+<table><tr><th>Pomiar</th><th>Wynik</th><th>Proponowany eksperyment</th></tr>
+<tr><td>Start do Docker API</td><td>2,3 s</td><td>Zapisać czas pięciu etapów z startup.rs. Oddzielić pobranie zasobów. Cel dla lokalnego cache to mediana poniżej 2 s z 30 startów.</td></tr>
+<tr><td>CPU w spoczynku</td><td>1,3% rdzenia</td><td>Porównać 0, 1 i 100 bezczynnych połączeń. Hipoteza dotyczy przejścia ze 100 do 5 ms w speck-net/src/lib.rs. Zmierzyć wybudzenia i p99 czasu odpowiedzi. Cel poniżej 0,5% bez pogorszenia p99.</td></tr>
+<tr><td>Pamięć na Macu</td><td>444 MiB → 2533 MiB</td><td>Druga liczba to 90 s po zwolnieniu 2 GiB przez kontener. Mierzyć VM i proces hosta oddzielnie. Balon nie obniżył footprintu w poprzednim teście. Pokazać koszt każdego profilu przed decyzją o zatrzymaniu.</td></tr>
+<tr><td>Kopia 10 tys. plików</td><td>6,61 s</td><td>Powtórzyć na VirtioFS i wolumenie gościa. Porównać ciepły i zimny cache. Zmierzyć typowy projekt z node_modules lub target. Zachować kod na Macu, sprawdzić osobny wolumen na artefakty.</td></tr>
+<tr><td>docker run / exec</td><td>175 / 40 ms</td><td>Zmierz liczbę połączeń na żądanie. proxy.rs tworzy klienta w passthrough. Sprawdzić ponowne użycie połączeń, restart demona i sesje hijack przed decyzją.</td></tr></table>
+<h3>Test obciążenia, którego nie zastąpi średnia</h3>
+<p><code>speck-vz/src/guest.rs:367–378</code> używa kolejki bez limitu. <code>speck-net/src/reorigin.rs:18–21</code> dopuszcza do 8 MiB danych w kolejce na kierunek. To pojemność, nie stała alokacja. Hipoteza dotyczy wzrostu pamięci przy wolnym odbiorcy. Mierzyć długość kolejek w bajtach, deskryptory i wątki przy 1, 10 i 100 strumieniach. Po rozłączeniu sprawdzić powrót do poziomu bazowego. Zachować ciągły odczyt vsock i bufory 4 MiB.</p>
+
+<h2>Kolejność prac</h2>
+<p><strong>Najpierw testy błędów CLI.</strong> Dodać lokalny serwer testowy Unix i sprawdzać program jako proces. Objąć build, run, exec i status. README pokazuje <code>build -t</code>, podczas gdy parser przyjmuje <code>--tag</code>. Uruchamiać przykłady w testach. W CI dołożyć macOS arm64 obok obecnego zadania Linux dla gościa.</p>
+<p><strong>Potem codzienny interfejs.</strong> Zacząć od wiarygodnego statusu i logów. Przetestować 80×24, mały terminal, NO_COLOR, przekierowania i JSON. Następnie dodać diagnostykę konkretnego celu przez VPN. Zostawić pełną składnię Dockera klientowi Docker.</p>
+<p><strong>Na koniec optymalizacje potwierdzone pomiarem.</strong> Zachować przezroczysty proxy D-21 i switch_root D-22. Wymagać przejścia testów CLI, conformance i egress na żywej VM oraz testu wybudzenia. Osobno śledzić rozmiar podpisanej binarki, pamięć, CPU i p95. Każdy naprawiony błąd powinien mieć test odtwarzający objaw.</p>
+<footer>Przegląd statyczny oraz lokalne próby CLI z kontrolowanymi odpowiedziami. Nie uruchamiałem VM ani testów sieci firmowej. Ścieżki commands/ odnoszą się do crates/speck-cli/src/commands/. Makieta nie wchodzi do binarki.</footer>
+</main>
+<script>
+const buttons = document.querySelectorAll('button')
+const screens = document.querySelectorAll('section')
+buttons.forEach((button, index) => button.onclick = () => {
+  buttons.forEach((item, i) => item.setAttribute('aria-pressed', String(i === index)))
+  screens.forEach((item, i) => item.hidden = i !== index)
+})
+</script>
+</html>
