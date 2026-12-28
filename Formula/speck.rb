@@ -1,8 +1,8 @@
 class Speck < Formula
   desc "Container runtime for Apple Silicon with VPN-proof networking"
   homepage "https://github.com/wasilak/speck"
-  url "https://github.com/wasilak/speck/releases/download/v1.5.4/spk-v1.5.4-aarch64-apple-darwin.tar.gz"
-  sha256 "224d950951034a5f15190862565c4fdb4fcd213464b31b44d9c721f8e3d35a63"
+  url "https://github.com/wasilak/speck/releases/download/v1.6.0/spk-v1.6.0-aarch64-apple-darwin.tar.gz"
+  sha256 "abcd0d1d227f8fea1d4f6474a3e09646b553e9fc198f6cc3f62cb42cad9623f3"
   license "AGPL-3.0-only"
 
   depends_on arch: :arm64
